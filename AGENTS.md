@@ -71,7 +71,9 @@ These are not negotiable. If one of them blocks you, stop and say so; do not wor
 | A request id of several parts, or an old id format | `CaRequestId`, with an adapter such as `FixedWidthRequestIdAdapter` for ids already stored |
 | A certificate, chain or bundle in any order | `CertificateChain.Parse` |
 | Step-by-step flow logging | the toolkit's `Flow` (the base class starts one for every hook) |
-| The renew-or-reissue decision | `RenewalPolicy.Decide`, from an override of `ResolveRenewOrReissue` |
+| The renew-or-reissue decision | `RenewalPolicy.Decide`, from an override of `ResolveRenewOrReissue`; override `ResolveRenewOrReissueAsync` when the decision needs a call to the CA or the Gateway |
+| Information for the requester beside the status message (validation records, steps) | `EnrollOutcome.WithContext(entries)`; it reaches Command as the enrollment context |
+| Template parameters the plugin did not declare, and the previous certificate's serial | `ctx.ProductParameters` |
 | An order that takes time | `PendingOrders.WaitForIssuanceAsync`, called as `ctx.WaitForIssuanceAsync(...)` |
 | Certificates in tests | `FakeCa`, `CertificateFixtures`, `CsrFactory` |
 | A fake network in tests | `ScriptedHandler`, `PlaybackHandler` |
