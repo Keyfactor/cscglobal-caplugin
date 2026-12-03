@@ -132,17 +132,14 @@ public class CscGlobalConfigTests
     [InlineData("ApiKey", "file:csc-test-not-a-file")]
     [InlineData("BearerToken", "env:CSC_TEST_NOT_A_VARIABLE")]
     [InlineData("BearerToken", "file:csc-test-not-a-file")]
-    public void Secret_Malformed_ReferenceIsRefusedByTheBinderButThePluginStillLoads(string name, string raw)
+    public void Secret_ThatLooksLikeAReference_IsTheValueAsItAlwaysWas(string name, string raw)
     {
-        // The binder does not accept a secret reference for these settings. The plugin warns without repeating
-        // the value and carries on; the client goes on sending the stored value as it always has.
+        // These settings accept only the value itself, so text that begins with env: or file: is the value: it is bound
+        // and sent as stored, which is what the plugin did before it used the toolkit. Nothing is looked up and nothing is logged.
         var (config, bound, log) = Bind((name, raw));
-        Assert.Equal(string.Empty, name == "ApiKey" ? config.ApiKey : config.BearerToken);
-        Assert.DoesNotContain(name, bound.Supplied);
-        var warning = Assert.Single(log.Warnings);
-        Assert.Contains($"'{name}'", warning);
-        Assert.DoesNotContain(raw, warning);
-        Assert.DoesNotContain(raw[(raw.IndexOf(':') + 1)..], warning);
+        Assert.Equal(raw, name == "ApiKey" ? config.ApiKey : config.BearerToken);
+        Assert.Contains(name, bound.Supplied);
+        Assert.Empty(log.Warnings);
     }
 
     [Fact]

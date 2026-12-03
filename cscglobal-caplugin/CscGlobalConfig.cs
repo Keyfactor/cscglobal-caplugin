@@ -20,7 +20,7 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 ///     <c>DefaultPageSize</c> is its own text setting that nothing reads, not a new name for <c>PageSize</c>.
 /// </remarks>
 [SettingOverride(nameof(Enabled), AnnotationType = "String")]
-[SettingOverride(nameof(SyncFilterDays), Description =
+[SettingOverride(nameof(SyncFilterDays), AnnotationDefault = "5", Description =
     "Days to look back on an incremental synchronization: certificates whose effective date at CSC is within " +
     "this many days before today are read. Whole number. Blank, 0 or a value that is not a whole number of 0 " +
     "or more uses 5. A full synchronization ignores it.")]
@@ -32,6 +32,8 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 [SettingOverride(nameof(TraceHttp), Remove = true)]
 [SettingOverride(nameof(MaxExtraWorkPerSync), Remove = true)]
 [SettingOverride(nameof(EnableExperimentalFeatures), Remove = true)]
+[SettingOrder(nameof(Enabled), nameof(CscGlobalUrl), nameof(ApiKey), nameof(BearerToken), nameof(DefaultPageSize),
+    nameof(SyncFilterDays), nameof(RenewalWindowDays))]
 public sealed class CscGlobalConfig : PluginConfigBase
 {
     /// <summary>The settings the plugin offers, in the order the Gateway has always been given them.</summary>
@@ -49,7 +51,7 @@ public sealed class CscGlobalConfig : PluginConfigBase
     /// <summary>What the plugin does when <c>SyncFilterDays</c> is absent, blank or 0.</summary>
     internal const int SyncFilterDaysWhenUnset = 5;
 
-    [Setting(Description =
+    [Setting(Default = "", Description =
         "Base address of the CSC Global API, for example https://apis.cscglobal.com. Give the scheme and host only: " +
         "the plugin adds the /dbs/api/v2/... paths itself. CSC supplies the address together with the API key.")]
     public string CscGlobalUrl { get; set; } = string.Empty;
@@ -79,59 +81,32 @@ public sealed class CscGlobalConfig : PluginConfigBase
     public int RenewalWindowDays { get; set; } = 30;
 
     /// <summary>
-    ///     The annotations for <c>GetCAConnectorAnnotations</c>: the toolkit's, with two things it cannot express.
-    ///     The order is the plugin's (<see cref="OfferedSettings" />); the toolkit lists inherited settings first.
-    ///     <c>SyncFilterDays</c> shows 5, the look-back the plugin applies, while an absent value still binds to 0;
-    ///     an override's <c>Default</c> would change what binds as well.
+    ///     The annotations for <c>GetCAConnectorAnnotations</c>, as the toolkit builds them from the attributes above.
     /// </summary>
-    internal static IReadOnlyList<ConfigAnnotation> ConnectorAnnotations()
-    {
-        var byName = SettingSchema.Annotations(typeof(CscGlobalConfig)).ToDictionary(a => a.Name, StringComparer.Ordinal);
-        return OfferedSettings.Select(name => byName[name]).Select(a => a.Name == nameof(SyncFilterDays)
-            ? a with { DefaultValue = SyncFilterDaysWhenUnset.ToString() }
-            : a).ToList();
-    }
+    internal static IReadOnlyList<ConfigAnnotation> ConnectorAnnotations() =>
+        SettingSchema.Annotations(typeof(CscGlobalConfig));
 
     /// <summary>
     ///     Binds the Gateway's connection data with the toolkit's lenient binder: a value of the wrong kind or outside
-    ///     its range is reported at Warning, the setting takes its default, and the plugin still loads. Only
-    ///     <see cref="OfferedSettings" /> are bound, under their exact names; the binder itself ignores case.
+    ///     its range is reported at Warning, the setting takes its default, and the plugin still loads. Names bind
+    ///     only in their exact case, as the plugin has always looked them up.
     /// </summary>
-    /// <remarks>
-    ///     Each value is still bound on its own first, for two things the lenient binder does not do. A secret given
-    ///     as a reference it does not accept remains an error that refuses the whole configuration, so that value is
-    ///     reported at Warning and left out here. And the result does not say which settings had a value refused,
-    ///     which <see cref="BoundConnection.Supplied" /> needs.
-    /// </remarks>
     /// <exception cref="Keyfactor.CAPlugin.Toolkit.Abstractions.CaConfigurationException">
-    ///     The binder still reports an error after the refused values were left out. No input is known to cause this.
+    ///     The lenient binder still reports an error. No input is known to cause this.
     /// </exception>
     internal static BoundConnection Bind(IEnumerable<KeyValuePair<string, object>>? connectionData, ILogger logger)
     {
-        var binder = new ConfigBinder(SecretResolver.Default) { Lenient = true };
-        var offered = new Dictionary<string, object?>(StringComparer.Ordinal);
-        var supplied = new HashSet<string>(StringComparer.Ordinal);
+        var data = (connectionData ?? Enumerable.Empty<KeyValuePair<string, object>>())
+            .Select(entry => new KeyValuePair<string, object?>(entry.Key, entry.Value)).ToList();
+        var result = new ConfigBinder(SecretResolver.Default) { Lenient = true, CaseSensitiveKeys = true }
+            .Bind<CscGlobalConfig>(data);
 
-        foreach (var entry in connectionData ?? Enumerable.Empty<KeyValuePair<string, object>>())
-        {
-            if (!OfferedSettings.Contains(entry.Key, StringComparer.Ordinal)) continue;
-
-            var alone = binder.Bind<CscGlobalConfig>(new[] { new KeyValuePair<string, object?>(entry.Key, entry.Value) });
-            if (alone.Success)
-            {
-                // A value the lenient binder replaced by the default gave a warning; the bind below reports it.
-                offered[entry.Key] = entry.Value;
-                if (alone.Warnings.Count == 0) supplied.Add(entry.Key);
-                continue;
-            }
-
-            // The binder's messages name the setting and never repeat a secret's value.
-            foreach (var error in alone.Errors)
-                logger.LogWarning("{Error} The value is ignored and the default is used.", error);
-        }
-
-        var result = binder.Bind<CscGlobalConfig>(offered);
+        // The binder's messages name the setting and never repeat a secret's value.
         foreach (var warning in result.Warnings) logger.LogWarning("{Warning}", warning);
+
+        var supplied = data.Select(entry => entry.Key)
+            .Where(key => OfferedSettings.Contains(key, StringComparer.Ordinal) && !result.Refused.Contains(key))
+            .ToHashSet(StringComparer.Ordinal);
         return new BoundConnection(result.Require(), supplied);
     }
 }

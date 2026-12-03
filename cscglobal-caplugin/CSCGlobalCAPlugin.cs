@@ -734,7 +734,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         {
             Comments = a.Description,
             Hidden = a.Hidden,
-            // The toolkit gives null for a setting without a default; the Gateway has always been given "".
+            // The toolkit gives null for a secret, whatever its Default; the Gateway has always been given "".
             DefaultValue = a.DefaultValue ?? string.Empty,
             Type = a.Type
         });
