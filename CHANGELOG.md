@@ -5,8 +5,9 @@ Breaking changes
 - The plugin now needs a Gateway that loads Keyfactor.AnyGateway.IAnyCAPlugin 3.3.0 and Keyfactor.PKI 8.3.1 (previously 3.1.0 and 8.1.1). Check your AnyCA Gateway REST version before upgrading.
 
 Changed
-- The plugin now uses the Keyfactor.CAPlugin.Toolkit libraries (0.1.0-preview.10). They ship in the plugin folder next to CSCGlobalCAPlugin.dll: install the whole folder, not the plugin DLL alone.
+- The plugin now uses the Keyfactor.CAPlugin.Toolkit libraries (0.1.0-preview.11). They ship in the plugin folder next to CSCGlobalCAPlugin.dll: install the whole folder, not the plugin DLL alone.
 - The descriptions of the CA connection settings shown by the Gateway have been rewritten to say what each setting does and what values it accepts. The setting names, their order, types and defaults are unchanged.
+- The description of the enrollment field "CN DCV Email" now gives its example address as admin@example.com. The field's name and use are unchanged.
 - Read-only calls to CSC (get certificate, list certificates, custom fields) are now retried, up to 4 attempts, after a 408, 429, 502, 503 or 504 response or a connection failure. Orders, renewals, reissues and revocations are still sent once and never repeated. Each call now has a 100 second limit that covers all of its attempts.
 - Request headers are sent in the order Authorization, apikey, Accept. The headers and their values are unchanged.
 - When a request to CSC fails, the Gateway now receives the underlying error for a record lookup or a revocation, with its cause, instead of a generic error whose text began "Error Occurred getting single cert" or "Revoke Failed with message".
@@ -43,7 +44,7 @@ v.1.1.1
 - Fixed Issue Template Configuration Params Missing and Certificate Profile Mapping Not Present
 
 v.1.0.2
-- Warning: enrollment field/template parameter with the name "CN DCV Email (admin@boingy.com)" has been renamed to "CN DCV Email" to make it compatible with the REST gateway. "Aplicant Pgone (+nn.nnnnnnnn)" has also been renamed to "Applicant Phone".
+- Warning: enrollment field/template parameter with the name "CN DCV Email (admin@example.com)" has been renamed to "CN DCV Email" to make it compatible with the REST gateway. "Aplicant Pgone (+nn.nnnnnnnn)" has also been renamed to "Applicant Phone".
 - Updated dependencies.
 - Added support for default values via enrollment parameters configured in the AnyGateway REST certificate template.
 - Fixed issue with non-ASCII characters breaking the gateway.

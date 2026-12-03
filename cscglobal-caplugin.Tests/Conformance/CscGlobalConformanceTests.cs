@@ -13,15 +13,14 @@ namespace CscGlobalCAPluginTests.Conformance;
 /// <summary>
 ///     The toolkit's conformance suite, run against the plugin as it is released: the plugin class with its real
 ///     <see cref="CscGlobalClient" />, and a <see cref="FakeCscGlobalCa" /> behind that client in place of the
-///     network (stage M6). The tests themselves are the toolkit's; nothing here selects or changes them.
+///     network (stage M6). The tests themselves are the toolkit's; none is skipped or edited here.
 /// </summary>
 /// <remarks>
 ///     <para>
-///         Every option of the suite is left at its default, so that it checks what it checks for any plugin.
-///         The plugin keeps old behaviour behind a few switches of the base class (no key rule, no record read
-///         before a revocation); the suite has a property to be told of each. They are not set here: whether
-///         that behaviour stays is not decided (docs/migration-baseline.md, section 14), and a test that fails
-///         for it says so.
+///         The suite's options are set below only where docs/migration-baseline.md records the plugin behaviour
+///         the option stands for; the row or question is named beside each. Two of them, <see cref="RefusesWeakKeys" />
+///         and <see cref="UsesRevocationGuard" />, stand for behaviour that is still Proposed there: their cases
+///         are switched off pending the owner's decision, not passed (section 16.3).
 ///     </para>
 ///     <para>
 ///         The suite drives the plugin through the toolkit's core class and calls its <c>Configure</c>, not the
@@ -37,7 +36,8 @@ public sealed class CscGlobalConformanceTests : PluginConformanceTests<CscGlobal
 
     public CscGlobalConformanceTests()
     {
-        _ca = new FakeCscGlobalCa(_apiKey, _bearerToken);
+        // An order stays pending until CompleteIssuanceAsync, as at the real CA (baseline section 6.6).
+        _ca = new FakeCscGlobalCa(_apiKey, _bearerToken) { IssueAtOnce = false };
     }
 
     public void Dispose()
@@ -64,6 +64,42 @@ public sealed class CscGlobalConformanceTests : PluginConformanceTests<CscGlobal
 
     /// <summary>The end-to-end matrix is written beside the test assembly, in the build output.</summary>
     protected override string? MatrixReportPath => Path.Combine(AppContext.BaseDirectory, "conformance-matrix.md");
+
+    // Baseline section 6.6: CSC always answers a new order pending, with a UUID and no certificate.
+    protected override bool IssuesAtEnrollment => false;
+
+    // Baseline section 6.6: the certificate exists once CSC has validated the order; the fake CA is told to issue it.
+    protected override Task CompleteIssuanceAsync(string caRequestId)
+    {
+        _ca.Issue(caRequestId);
+        return Task.CompletedTask;
+    }
+
+    // Baseline section 14, lenient binding (Decided in M2 and M5) and no required setting (D8, D9; Q68): nothing is refused.
+    protected override KeyValuePair<string, object?>? InvalidSetting => null;
+
+    // Baseline section 5: a request id is the order's 36-character UUID. The fake CA makes random ones; it never made this one.
+    protected override string UnknownRecordId => "ffffffff-ffff-4fff-8fff-ffffffffffff";
+
+    // Baseline section 14, Decided Q34: the client's own exception reaches the Gateway for a record the CA does not have.
+    protected override bool ReportsUnknownRecordAsBusinessError => false;
+
+    // Baseline section 14, Decided Q48: AppendEnrollSummary is off; the plugin writes its own summary.
+    protected override bool AppendsEnrollSummary => false;
+
+    // Baseline section 14, Decided Q51: a request without product information is refused.
+    protected override bool MatrixEnrollsWithoutProduct => false;
+
+    // Baseline section 14, Decided Q52: the explicit Renew and Reissue types order nothing (D15).
+    protected override bool MatrixRenewsAndReissues => false;
+
+    // Baseline section 14, "not adopted in M5 run 5", PROPOSED (Q67): the key policy is empty. The case is switched off
+    // pending the owner's decision, not passed.
+    protected override bool RefusesWeakKeys => false;
+
+    // Baseline section 14, "not adopted in M5 run 3", PROPOSED (Q67): GuardRevocations is off. The case is switched off
+    // pending the owner's decision, not passed.
+    protected override bool UsesRevocationGuard => false;
 
     private static string FindInRepository(string fileName)
     {

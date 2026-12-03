@@ -325,7 +325,7 @@ public class RequestManagerTests
     [Fact]
     public void GetDomainControlValidation_NoMatchingHost_ReturnsNull()
     {
-        var result = Manager.GetDomainControlValidation("EMAIL", new[] { "admin@other.com" }, "www.example.com");
+        var result = Manager.GetDomainControlValidation("EMAIL", new[] { "admin@other.test" }, "www.example.com");
         Assert.Null(result);
     }
 
@@ -469,7 +469,7 @@ public class RequestManagerTests
         var productInfo = ProductInfo("CSC TrustedSecure OV, Multiple Names", new Dictionary<string, string>
         {
             ["Domain Control Validation Method"] = "EMAIL",
-            [EnrollmentConfigConstants.AdditionalSansCommaSeparatedDcvEmails] = "admin@example.com,admin@other.com"
+            [EnrollmentConfigConstants.AdditionalSansCommaSeparatedDcvEmails] = "admin@example.com,admin@other.test"
         });
 
         var request = Manager.GetRegistrationRequest(productInfo, SampleCsr, sans, new List<GetCustomField>());

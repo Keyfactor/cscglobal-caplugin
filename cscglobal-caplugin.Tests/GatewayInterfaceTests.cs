@@ -1095,7 +1095,7 @@ public class GatewayInterfaceTests
             ("Organization Contact", "OPTIONAL: Organization Contact (selected from CSC configuration)", "String", "", false),
             ("Business Unit", "OPTIONAL: Business Unit (selected from CSC configuration)", "String", "", false),
             ("Notification Email(s) Comma Separated", "OPTIONAL: Notification Email(s), comma separated", "String", "", false),
-            ("CN DCV Email", "OPTIONAL: CN DCV Email (e.g. admin@yourdomain.com)", "String", "", false),
+            ("CN DCV Email", "OPTIONAL: CN DCV Email (e.g. admin@example.com)", "String", "", false),
             ("Organization Country", "OPTIONAL: Organization Country", "String", "", false),
             ("Addtl Sans Comma Separated DCV Emails", "OPTIONAL: Additional SANs DCV Emails, comma separated", "String", "", false)
         };

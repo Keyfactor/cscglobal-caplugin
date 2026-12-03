@@ -165,6 +165,24 @@ public class FakeCscGlobalCaTests
     }
 
     [Fact]
+    public async Task AnOrderLeftPending_IsReadWithItsCertificate_OnceTheFakeCaIsToldToIssueIt()
+    {
+        using var ca = NewCa();
+        ca.IssueAtOnce = false;
+        var plugin = Start(ca);
+        var id = (await EnrollNew(plugin)).CARequestID;
+        Assert.Null((await plugin.GetSingleRecord(id)).Certificate);
+
+        ca.Issue(id); // stands for the validation the real CA waits for (made up)
+
+        var record = await plugin.GetSingleRecord(id);
+        Assert.Equal((int)EndEntityStatus.GENERATED, record.Status);
+        Assert.NotNull(record.Certificate);
+        Assert.Equal(id, Assert.Single(await Synchronize(plugin)).CARequestID);
+        Assert.Throws<InvalidOperationException>(() => ca.Issue(Guid.NewGuid().ToString()));
+    }
+
+    [Fact]
     public async Task ARecordTheCaDoesNotHave_FailsTheLookupAndTheRevocation_WithTheClientsException()
     {
         using var ca = NewCa();

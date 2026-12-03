@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates, or checks, everything that must agree with the code, with the toolkit's caplugin-manifest tool:
 # cscglobal-caplugin/manifest.json, docsource/reference/configuration.md, and the about.carest block and gateway_framework of
-# integration-manifest.json, which is also validated against Keyfactor's published schema (tools/integration-manifest-schema.json).
+# integration-manifest.json, which is also validated against Keyfactor's schema (the copy built into the tool).
 # compatibility.json is checked against the project file. README.md is not touched: Keyfactor's doctool writes it.
 #
 #   tools/generate-manifests.sh           write the files

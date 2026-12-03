@@ -1,0 +1,5 @@
+# Findings of tools/ci-checks.sh that a person has looked at and accepted. One extended regular expression per line,
+# matched against the whole "file:line:text" of a finding. Say why on the line above each entry, and name the file.
+
+# Not a key: the header and footer of a private-key block around the four letters AAAA, an input that shows the certificate parser ignores such a block. Approved by the owner, 2026-12-03.
+^\./cscglobal-caplugin\.Tests/CertificateChainTests\.cs:[0-9]+:.*-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----

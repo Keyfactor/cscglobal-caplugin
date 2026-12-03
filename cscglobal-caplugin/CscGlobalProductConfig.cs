@@ -68,7 +68,7 @@ public sealed class CscGlobalProductConfig
     public string NotificationEmailsCommaSeparated { get; set; } = string.Empty;
 
     [Setting(Name = EnrollmentConfigConstants.CnDcvEmail, Default = "",
-        Description = "OPTIONAL: CN DCV Email (e.g. admin@yourdomain.com)")]
+        Description = "OPTIONAL: CN DCV Email (e.g. admin@example.com)")]
     public string CnDcvEmail { get; set; } = string.Empty;
 
     [Setting(Name = EnrollmentConfigConstants.OrganizationCountry, Default = "",

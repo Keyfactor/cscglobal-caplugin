@@ -32,7 +32,8 @@ namespace CscGlobalCAPluginTests.Conformance;
 ///         <item>A record that does not exist is answered 404 on the GET and refused with 400 on the PUT.</item>
 ///         <item>
 ///             An order is ACTIVE with its certificate as soon as it is placed
-///             (<see cref="IssueAtOnce" />). The real CA waits for domain control validation first.
+///             (<see cref="IssueAtOnce" />). The real CA waits for domain control validation first; with
+///             <see cref="IssueAtOnce" /> false the order stays <c>Pending</c> until <see cref="Issue" /> is called.
 ///         </item>
 ///         <item>A renewal and a reissue each get a new UUID and leave the earlier order as it was.</item>
 ///         <item>Revoking an order that is already revoked, or not issued, is refused with 400.</item>
@@ -88,8 +89,26 @@ internal sealed class FakeCscGlobalCa : IDisposable
     /// <summary>The network of the fake CA.</summary>
     public ScriptedHandler Handler { get; }
 
-    /// <summary>False leaves a new order <c>Pending</c> without a certificate, as the real CA does until validation.</summary>
+    /// <summary>
+    ///     False leaves a new order <c>Pending</c> without a certificate, as the real CA does until validation;
+    ///     <see cref="Issue" /> then issues it.
+    /// </summary>
     public bool IssueAtOnce { get; set; } = true;
+
+    /// <summary>
+    ///     Issues an order that was left <c>Pending</c>: it becomes <c>ACTIVE</c> and its certificate is shown from
+    ///     then on. This stands for the validation the real CA waits for; no call of the API does it. An order that
+    ///     is already issued or revoked is left as it is.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The fake CA has no order with this UUID.</exception>
+    public void Issue(string uuid)
+    {
+        lock (_lock)
+        {
+            var order = Find(uuid) ?? throw new InvalidOperationException($"The fake CA has no order '{uuid}'.");
+            if (order.Status == "Pending") order.Status = "ACTIVE";
+        }
+    }
 
     /// <summary>
     ///     True makes the fake CA read a <c>csr</c> text whose PEM header or footer has a line break inside it, by

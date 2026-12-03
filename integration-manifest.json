@@ -81,7 +81,7 @@
         },
         {
           "name": "CN DCV Email",
-          "description": "OPTIONAL: CN DCV Email (e.g. admin@yourdomain.com)"
+          "description": "OPTIONAL: CN DCV Email (e.g. admin@example.com)"
         },
         {
           "name": "Organization Country",
