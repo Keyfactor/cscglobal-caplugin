@@ -8,6 +8,7 @@
 using System.Net.Mail;
 using System.Text;
 using Keyfactor.AnyGateway.Extensions;
+using Keyfactor.CAPlugin.Toolkit.Abstractions;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
 using Keyfactor.Logging;
@@ -486,30 +487,52 @@ public class RequestManager
         return evDetails;
     }
 
-    public int MapReturnStatus(string cscGlobalStatus)
-    {
-        int returnStatus;
+    // The CA's status words, as it writes them.
+    private const string Active = "ACTIVE";
+    private const string Initial = "Initial";
+    private const string Pending = "Pending";
+    private const string Revoked = "REVOKED";
+    private static readonly string[] StatusWords = { Active, Initial, Pending, Revoked };
 
-        switch (cscGlobalStatus)
+    /// <summary>The CA's status words and the state each stands for. A word that is not here is a failure.</summary>
+    internal static readonly StatusMap Statuses = StatusMap.Create()
+        .Map(CertStatus.Issued, Active)
+        .Map(CertStatus.Pending, Initial, Pending)
+        .Map(CertStatus.Revoked, Revoked)
+        .WithDefault(CertStatus.Failed);
+
+    public int MapReturnStatus(string? cscGlobalStatus)
+    {
+        var state = Statuses.Resolve(cscGlobalStatus, out var known)
+;
+
+        // StatusMap finds a word whatever its case and with blanks around it. The plugin has only ever known the
+        // four words exactly as written above, and anything else was a failure (defect D29). That stays until a
+        // change is decided: a word the map found in another spelling counts as not found.
+        if (known && !StatusWords.Contains(cscGlobalStatus, StringComparer.Ordinal))
         {
-            case "ACTIVE":
-                returnStatus = (int)EndEntityStatus.GENERATED;
-                break;
-            case "Initial":
-                returnStatus = (int)EndEntityStatus.INITIALIZED;
-                break;
-            case "Pending":
-                returnStatus = (int)EndEntityStatus.INPROCESS;
-                break;
-            case "REVOKED":
-                returnStatus = (int)EndEntityStatus.REVOKED;
-                break;
-            default:
-                Logger.LogWarning($"Unrecognized CSC Global status '{cscGlobalStatus}'; mapping to FAILED");
-                returnStatus = (int)EndEntityStatus.FAILED;
-                break;
+            known = false;
+            state = CertStatus.Failed;
         }
 
-        return returnStatus;
+        if (!known)
+            Logger.LogWarning($"Unrecognized CSC Global status '{cscGlobalStatus}'; mapping to FAILED");
+
+        switch (state)
+        {
+            case CertStatus.Issued:
+                return (int)EndEntityStatus.GENERATED;
+            case CertStatus.Revoked:
+                return (int)EndEntityStatus.REVOKED;
+            case CertStatus.Pending:
+                // CertStatus has one state for an order that is not issued yet. The Gateway has always been given
+                // two: INITIALIZED for the CA's "Initial" and INPROCESS for its "Pending".
+                return cscGlobalStatus == Initial
+                    ? (int)EndEntityStatus.INITIALIZED
+                    : (int)EndEntityStatus.INPROCESS;
+            default:
+                return (int)EndEntityStatus.FAILED;
+        }
     }
+
 }

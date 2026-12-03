@@ -6,13 +6,13 @@
 // and limitations under the License.
 
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
-using System.Text.RegularExpressions;
 using Keyfactor.AnyGateway.Extensions;
+using Keyfactor.CAPlugin.Toolkit.Abstractions;
 using Keyfactor.CAPlugin.Toolkit.Http;
 using Keyfactor.CAPlugin.Toolkit.Logging;
+using Keyfactor.CAPlugin.Toolkit.Pki;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
@@ -132,10 +132,10 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         try
         {
             Logger.MethodEntry(LogLevel.Debug);
-            if (string.IsNullOrEmpty(caRequestID) || caRequestID.Length < 36)
+            // The record is reported under the UUID read from the id, not under the id as it was passed in (D17).
+            if (!StoredRequestId.TryReadUuid(caRequestID, out var keyfactorCaId))
                 throw new ArgumentException($"CA request ID '{caRequestID}' is missing or too short to contain a valid UUID", nameof(caRequestID));
 
-            var keyfactorCaId = caRequestID.Substring(0, 36); //todo fix to use pipe delimiter
             Logger.LogTrace($"Keyfactor Ca Id: {keyfactorCaId}");
             // The Gateway gives this operation no cancellation token.
             var certificateResponse =
@@ -315,10 +315,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         try
         {
             Logger.LogInformation($"Starting Revoke for CA request ID {caRequestID}, reason {revocationReason}");
-            if (string.IsNullOrEmpty(caRequestID) || caRequestID.Length < 36)
+            if (!StoredRequestId.TryReadUuid(caRequestID, out var uuid))
                 throw new ArgumentException($"CA request ID '{caRequestID}' is missing or too short to contain a valid UUID", nameof(caRequestID));
-
-            var uuid = caRequestID.Substring(0, 36); //todo fix to use pipe delimiter
 
             var revokeResponse = await flow.StepAsync("SubmitRevokeCertificate",
                 () => CscGlobalClient.SubmitRevokeCertificateAsync(uuid, CancellationToken.None));
@@ -459,7 +457,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     try
                     {
                         var liveCert = await flow.StepAsync("FetchLiveCertForDecision",
-                            () => CscGlobalClient.SubmitGetCertificateAsync(order_id[..36], CancellationToken.None));
+                            () => CscGlobalClient.SubmitGetCertificateAsync(StoredRequestId.ReadUuid(order_id), CancellationToken.None));
 
                         if (liveCert != null && DateTime.TryParse(liveCert.OrderDate, out var orderDate))
                         {
@@ -498,6 +496,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                             //priorCert = _certificateDataReader.get(
                             //DataConversion.HexToBytes(productInfo.ProductParameters["PriorCertSN"]));
                             //uUId = priorCert.CARequestID.Substring(0, 36); //uUId is a GUID
+                            // The stored id goes to the CA as it is, not read down to its UUID as for a reissue
+                            // or a revoke (defect D17, kept).
                             uUId = await _certificateDataReader.GetRequestIDBySerialNumber(
                                 productParameters.GetValueOrDefault("PriorCertSN", ""));
                             Logger.LogTrace($"Renew uUId: {uUId}");
@@ -530,7 +530,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     {
                         var requestid = await _certificateDataReader.GetRequestIDBySerialNumber(
                             productParameters.GetValueOrDefault("PriorCertSN", ""));
-                        if (string.IsNullOrEmpty(requestid) || requestid.Length < 36)
+                        if (!StoredRequestId.TryReadUuid(requestid, out uUId))
                         {
                             Logger.LogWarning($"Could not find a valid Keyfactor request ID for prior certificate serial number for product {productInfo.ProductID}");
                             flow.FailStep("Reissue", "No valid request ID found for prior certificate serial number");
@@ -542,8 +542,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                             };
                         }
 
-                        uUId = requestid.Substring(0, 36); //uUId is a GUID
                         Logger.LogTrace($"Reissue uUId: {uUId}");
+
                         reissueRequest = _requestManager.GetReissueRequest(productInfo, uUId, csr, san, customFields);
                         var reissueResponse = await flow.StepAsync("SubmitReissue",
                             () => CscGlobalClient.SubmitReissueAsync(reissueRequest, CancellationToken.None));
@@ -860,16 +860,15 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
 
     #region PRIVATE
 
-    //Trying to fix leaf extraction
-    private static readonly Regex PemBlock = new(
-        "-----BEGIN CERTIFICATE-----\\s*(?<b64>[A-Za-z0-9+/=\\r\\n]+?)\\s*-----END CERTIFICATE-----",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Singleline);
-
-    private static readonly Regex Ws = new("\\s+", RegexOptions.Compiled);
-
     /// <summary>
     ///     Returns the end-entity certificate as Base64 DER (no PEM headers), or "" if none could be found.
     /// </summary>
+    /// <remarks>
+    ///     The toolkit's <see cref="CertificateChain.Parse(string)" /> reads the text and picks the end-entity
+    ///     certificate. It throws where this method has always answered: for text without a certificate it gave "",
+    ///     and for text it could only partly use it gave the first certificate that could be the end-entity. Those
+    ///     answers are kept, see <see cref="FirstEndEntityOrEmpty" />.
+    /// </remarks>
     public string GetEndEntityCertificate(string pemChain)
     {
         if (string.IsNullOrWhiteSpace(pemChain))
@@ -878,162 +877,74 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
             return string.Empty;
         }
 
-        // 1) Extract certs block-by-block, ignoring any garbage outside of valid fences.
-        var certs = ExtractCertificates(pemChain);
-        if (certs.Count == 0)
-        {
-            Logger.LogWarning("No valid certificate blocks found in input.");
-            return string.Empty;
-        }
-
-        // 2) Pick the leaf (end-entity).
-        var leaf = FindLeaf(certs);
-        if (leaf is null)
-        {
-            Logger.LogWarning("Could not determine end-entity certificate from the provided chain.");
-            return string.Empty;
-        }
-
         try
         {
-            // 3) Export to DER and Base64 (no headers).
-            var der = leaf.Export(X509ContentType.Cert);
-            var b64 = Convert.ToBase64String(der);
+            using var chain = CertificateChain.Parse(pemChain);
             Logger.LogTrace("End-entity certificate exported successfully.");
-            return b64;
+            return chain.EndEntityBase64;
         }
-        catch (Exception ex)
+        catch (Exception refused)
         {
-            Logger.LogError(ex, "Failed to export end-entity certificate.");
+            // Documented: CaPluginException. Seen as well: FormatException and CryptographicException, for a
+            // CERTIFICATE block that does not hold a certificate.
+            var certificate = FirstEndEntityOrEmpty(pemChain);
+            if (certificate.Length == 0)
+                Logger.LogWarning(refused, "No valid certificate blocks found in input.");
+            else
+                Logger.LogWarning("The certificate text was not a single clean chain ({Reason}); using the first certificate in it that can be the end-entity.",
+                    refused.Message);
+            return certificate;
+        }
+    }
+
+    /// <summary>
+    ///     What the plugin has always answered for text <see cref="CertificateChain.Parse(string)" /> refuses: blocks
+    ///     that do not hold a certificate are left out, and when several certificates could each be the end-entity
+    ///     the first of them in the text is used (defect D28). "" when no block holds a certificate.
+    /// </summary>
+    /// <remarks>
+    ///     One answer is not kept. <see cref="PemHelpers.SplitCertificates" /> throws for a block whose text is not
+    ///     base64, so such a block can no longer be left out: the answer is "" where it was the certificate beside it.
+    /// </remarks>
+
+    private static string FirstEndEntityOrEmpty(string pemChain)
+    {
+        List<string> readable;
+        try
+        {
+            readable = PemHelpers.SplitCertificates(pemChain).Where(HoldsACertificate).ToList();
+        }
+        catch (Exception)
+        {
             return string.Empty;
         }
-        finally
-        {
-            // Dispose everything we created.
-            foreach (var c in certs) c.Dispose();
-        }
-    }
 
-    private List<X509Certificate2> ExtractCertificates(string pem)
-    {
-        var results = new List<X509Certificate2>();
-
-        foreach (Match m in PemBlock.Matches(pem))
-        {
-            var b64 = m.Groups["b64"].Value;
-            if (string.IsNullOrWhiteSpace(b64))
-            {
-                Logger.LogTrace("Skipping empty PEM block.");
-                continue;
-            }
-
-            // Normalize: remove all whitespace and non-base64 spacers that sometimes creep in
-            b64 = Ws.Replace(b64, string.Empty);
-
-            // Strict Base64 decode with validation.
+        // The longest leading run of certificates with one end-entity among them ends at the first candidate.
+        for (var count = readable.Count; count > 0; count--)
             try
             {
-                // Convert.TryFromBase64String is fast and avoids temporary arrays when possible
-                if (!Convert.TryFromBase64String(b64, new Span<byte>(new byte[GetDecodedLength(b64)]),
-                        out var bytesWritten))
-                {
-                    // Fallback to FromBase64String to trigger a clear exception path
-                    var discard = Convert.FromBase64String(b64);
-                    bytesWritten = discard.Length; // unreachable if invalid
-                }
+                using var chain = CertificateChain.Parse(string.Join("\n", readable.Take(count)));
+                return chain.EndEntityBase64;
+            }
+            catch (CaPluginException)
+            {
+                // Still more than one candidate: try without the last certificate.
+            }
 
-                var der = Convert.FromBase64String(b64);
-                var cert = new X509Certificate2(der);
-                results.Add(cert);
-                Logger.LogTrace($"Imported certificate: Subject='{cert.Subject}', Issuer='{cert.Issuer}'");
-            }
-            catch (FormatException fex)
-            {
-                Logger.LogWarning(fex, "Invalid Base64 inside a PEM block; skipping this block.");
-            }
-            catch (CryptographicException cex)
-            {
-                Logger.LogWarning(cex, "DER payload failed to parse as X509; skipping this block.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogWarning(ex, "Unexpected error while parsing a PEM block; skipping this block.");
-            }
-        }
-
-        return results;
+        return string.Empty;
     }
 
-    // Heuristic leaf selection:
-    //  - Prefer a certificate with CA=false (BasicConstraints) and whose Subject is not an Issuer of any other cert.
-    //  - If multiple, prefer the one whose Subject does not appear as any Issuer at all.
-    //  - As a last resort, pick the one with the longest chain distance (i.e., not issuing others).
-    private X509Certificate2? FindLeaf(IReadOnlyList<X509Certificate2> certs)
+    private static bool HoldsACertificate(string pemBlock)
     {
-        // Build sets for quick lookups
-        var issuers = new HashSet<string>(certs.Select(c => c.Issuer), StringComparer.OrdinalIgnoreCase);
-        var subjects = new HashSet<string>(certs.Select(c => c.Subject), StringComparer.OrdinalIgnoreCase);
-
-        bool IsCa(X509Certificate2 c)
+        try
         {
-            try
-            {
-                var bc = c.Extensions["2.5.29.19"]; // Basic Constraints
-                if (bc is X509BasicConstraintsExtension bce)
-                    return bce.CertificateAuthority;
-            }
-            catch
-            {
-                /* ignore and treat as unknown */
-            }
-
-            return false; // if unknown, bias towards non-CA for end-entity picking
+            using var one = CertificateChain.Parse(pemBlock);
+            return true;
         }
-
-        // Candidates that do not issue others (their Subject is not an Issuer of any other).
-        var nonIssuers = certs.Where(c =>
-            !certs.Any(o =>
-                !ReferenceEquals(o, c) && string.Equals(o.Issuer, c.Subject, StringComparison.OrdinalIgnoreCase))
-        ).ToList();
-
-        // Prefer non-CA among non-issuers
-        var nonIssuerNonCa = nonIssuers.Where(c => !IsCa(c)).ToList();
-        if (nonIssuerNonCa.Count == 1) return nonIssuerNonCa[0];
-        if (nonIssuerNonCa.Count > 1)
-            // If multiple, pick the one whose subject appears least as an issuer (tie-breaker unnecessary here since nonIssuers already exclude issuers).
-            return nonIssuerNonCa[0];
-
-        // If that failed, pick any non-CA that is not an issuer in the set of all issuers
-        var anyNonCa = certs.Where(c => !IsCa(c)).ToList();
-        if (anyNonCa.Count == 1) return anyNonCa[0];
-        if (anyNonCa.Count > 1)
+        catch (Exception)
         {
-            // Prefer one whose subject is not equal to any issuer (a stricter non-issuer check across entire set)
-            var strict = anyNonCa.FirstOrDefault(c => !issuers.Contains(c.Subject));
-            if (strict != null) return strict;
-
-            return anyNonCa[0];
+            return false;
         }
-
-        // Last resort: pick the cert that issues nobody else (even if CA=true)
-        if (nonIssuers.Count > 0) return nonIssuers[0];
-
-        // Give up
-        return null;
-    }
-
-    private static int GetDecodedLength(string b64)
-    {
-        // Approximate decoded length: 3/4 of input, minus padding effect
-        var len = b64.Length;
-        var padding = 0;
-        if (len >= 2)
-        {
-            if (b64[^1] == '=') padding++;
-            if (b64[^2] == '=') padding++;
-        }
-
-        return Math.Max(0, len / 4 * 3 - padding);
     }
 
     private string ExportCollectionToPem(X509Certificate2Collection collection)

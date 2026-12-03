@@ -210,6 +210,43 @@ version stored an id longer than 36 characters is not shown by the code (open qu
 **What synchronization reports.** `CARequestID = $"{Uuid}"`: the full `uuid` from the list response, or an empty string
 when it is null (P:248). No truncation.
 
+### 5.1 Since stage M4
+
+The `Substring` calls are gone. A stored id is read in one place, `cscglobal-caplugin/StoredRequestId.cs`, with the
+toolkit's `CaRequestId.TryParse` and a `FixedWidthRequestIdAdapter(36)` for the ids already stored
+(Keyfactor.CAPlugin.Toolkit.Pki 0.1.0-preview.7). **No result changed**: for every id the UUID read is its first 36
+characters, and an id that is null, empty or shorter than 36 characters is refused, as before.
+
+| Stored format | Read as | Before |
+|---|---|---|
+| The CA's UUID, 36 characters (the only form the plugin writes) | One part, the UUID | The same 36 characters |
+| A UUID followed by more text, no pipe (what the `Substring(0, 36)` calls allowed for; Q5) | Two parts by the adapter, the UUID first | The first 36 characters |
+| A UUID, a pipe, more text (the toolkit's own format; what the `todo fix to use pipe delimiter` comments had in mind) | Two parts by `CaRequestId`, the UUID first | The first 36 characters |
+| Null, empty, or shorter than 36 characters | Refused by the plugin's length check; `CaRequestId` alone would read a short id as one part | Refused |
+| A pipe anywhere but straight after the UUID | The first 36 characters: `CaRequestId` splits at the pipe and does not ask the adapter, so the plugin then reads the id by width alone | The first 36 characters |
+
+Per operation, before and after stage M4 (identical):
+
+| Operation | Sent to the CA | Reported to the Gateway |
+|---|---|---|
+| Get single record | `GET /tls/certificate/{UUID}` | `CARequestID` = the UUID read, **not** the id passed in (D17) |
+| Revoke | `PUT /tls/revoke/{UUID}` | The status number only |
+| Renew-or-reissue decision | `GET /tls/certificate/{UUID}`; the fallback asks the Gateway and `GetSingleRecord` with the **whole** stored id | Nothing by itself |
+| Renewal | `uuid` = the **whole** stored id, not read down to the UUID and not checked for length (D17) | `CARequestID` = `result.status.uuid` from the CA, unchanged |
+| Reissue | `uuid` = the UUID | `CARequestID` = `result.status.uuid` from the CA, unchanged |
+| New enrollment | No id is sent | `CARequestID` = `result.status.uuid` from the CA, unchanged; may be null (D18) |
+| Synchronize | No id is sent | `CARequestID` = the CA's `uuid`, unchanged; `""` when the CA sends none |
+
+- **D17 did not move.** Keeping it was possible: the renewal passes the stored text on without reading it, so nothing
+  had to change there.
+- The plugin does not write ids through `CaRequestId`. For a UUID the text would be the same; `CaRequestId.Create`
+  refuses an empty part, and today a null or empty id is reported as it is (D18).
+- A stored id shorter than 36 characters in the renew-or-reissue decision used to fail inside the lookup step with the
+  exception of `Substring`, and its text reaches the requester in the step summary
+  (`falling back to cert expiry: Index and length must refer to a location within the string. (Parameter 'length')`).
+  `StoredRequestId.ReadUuid` throws the same exception type with the same text, so the summary is unchanged (D46).
+- Tests: `cscglobal-caplugin.Tests/RequestIdTests.cs`.
+
 ---
 
 ## 6. Operations
@@ -410,6 +447,40 @@ Tests: TP:706, 945, TRM:237-288, TRM:715-760, TC:188-239.
   exception (P:193-200, logged at Error and **rethrown** unchanged; test TP:400).
 - Logged: Information for the mode (P:169, 178), the count retrieved (P:211, C:281) and queued/skipped totals (P:275).
 
+### 6.13 The certificate text, since stage M4
+
+Get single record and synchronize still decode the CA's `certificate` field themselves (base64 of text; ASCII in the
+one, UTF-8 with cleaning in the other, D27). What they then did with the text, the plugin's own parser (two regular
+expressions, `ExtractCertificates`, `FindLeaf`, `GetDecodedLength`), is replaced by the toolkit's
+`CertificateChain.Parse(string)` and `EndEntityBase64` (Keyfactor.CAPlugin.Toolkit.Pki 0.1.0-preview.7), inside the
+same public method `GetEndEntityCertificate`.
+
+`CertificateChain.Parse` throws where the old parser answered. The old answers are kept by
+`GetEndEntityCertificate`, with toolkit calls only (`PemHelpers.SplitCertificates`, then `CertificateChain.Parse` on
+each block and on the leading blocks):
+
+| Text | `CertificateChain.Parse` alone | Old parser, and the plugin now |
+|---|---|---|
+| Null, empty, blank | `CaPluginException` "The CA returned no certificate data." | `""` |
+| Text that is neither PEM nor base64 | `CaPluginException` | `""` |
+| PEM text with no complete `CERTIFICATE` block (no END line, another label) | `CaPluginException` | `""` |
+| One block whose text is not base64 | `FormatException` (not documented) | `""` |
+| One block that is empty, or base64 that is not a certificate | `CryptographicException` (not documented) | `""` |
+| Several certificates that could each be the end-entity (two unrelated ones; two under one CA) | `CaPluginException` "…could each be the end-entity certificate…" | The first of them in the text (D28) |
+| A certificate beside a block that is empty or is not a certificate | `CryptographicException` | The certificate |
+| One certificate; a chain in any order; CRLF or no line breaks; text around the blocks; the same certificate twice; a byte order mark | The end-entity certificate | The same |
+
+Two answers changed (Proposed, section 14); no test from before the stage covered either:
+
+| Text | Old parser | The plugin now |
+|---|---|---|
+| Base64 DER without PEM lines; a PKCS#7 bundle in base64; PEM with indented lines or with blanks in place of line breaks | `""`: no PEM block was found, so synchronize skipped the record and get single record returned no certificate | The certificate, because `CertificateChain.Parse` reads these forms |
+| A certificate beside a block whose text is not base64 | The certificate; the bad block was skipped | `""`: `CertificateChain.Parse` and `PemHelpers.SplitCertificates` both throw `FormatException` for the whole text, so it cannot be taken apart with the toolkit |
+
+Tests: the eight `GetEndEntityCertificate_*` tests in TP are unchanged and pass;
+`cscglobal-caplugin.Tests/CertificateChainTests.cs` gives the same inputs, and more, to `CertificateChain.Parse` and to
+the plugin.
+
 ---
 
 ## 7. Status words
@@ -426,6 +497,22 @@ single record (P:139) and synchronize (P:226).
 | anything else, including null, `""`, `active`, `PENDING` | FAILED, with a Warning `Unrecognized CSC Global status '{word}'; mapping to FAILED` | 11 |
 
 Tests: TRM:348-363 (the four words, `SOMETHING_ELSE`, null). Case variants are not tested.
+
+**Since stage M4.** The switch statement is a toolkit `StatusMap` (`RequestManager.Statuses`,
+Keyfactor.CAPlugin.Toolkit.Abstractions 0.1.0-preview.7): `ACTIVE` is `CertStatus.Issued`, `Initial` and `Pending` are
+`CertStatus.Pending`, `REVOKED` is `CertStatus.Revoked`, and the default is `CertStatus.Failed`. **Every result in the
+table above is unchanged**, including the Warning for an unknown word. Two things are done by the plugin around the map:
+
+- `StatusMap` finds a word whatever its case and with blanks around it (`active`, `PENDING`, ` ACTIVE`). The plugin
+  accepts the map's answer only when the word is spelled exactly as in the table; otherwise the word counts as unknown
+  and the result is FAILED (11), as before (D29). The difference is Proposed in section 14.
+- `CertStatus` has one state for an order that is not issued yet, and the Gateway has always been given two. For
+  `CertStatus.Pending` the plugin reports INITIALIZED (20) when the word is `Initial` and INPROCESS (30) otherwise. The
+  plugin converts `CertStatus` to the Gateway's number itself; the toolkit does that in its Gateway package, which is
+  not referenced before stage M5.
+
+Tests: `cscglobal-caplugin.Tests/StatusMapTests.cs` (every word of the table, other cases, blanks, each word through get
+single record and synchronize).
 
 Statuses not taken from a CA word:
 
@@ -495,30 +582,39 @@ What the client logs:
 ### 9.1 Since stage M3
 
 The tables above describe the client before stage M3. It is now built on the toolkit's `HttpClientBuilder` and
-`JsonApiClient` (Keyfactor.CAPlugin.Toolkit.Http 0.1.0-preview.5). The endpoints, paths and query strings are unchanged.
+`JsonApiClient` (Keyfactor.CAPlugin.Toolkit.Http 0.1.0-preview.7). The endpoints, paths and query strings are unchanged.
+This section was corrected at the start of stage M4 from `cscglobal-caplugin/Client/CscGlobalClient.cs` as committed in
+`eee902f`: it had described the client of stage M3 on preview.5, which held two `HttpClient`s and a handler that
+restored four things. `C:n` in this section is a line of that file as it is now.
 
 | Topic | Now |
 |---|---|
-| Construction | One `CscGlobalClient` per configuration, kept by the plugin and reused. `Initialize` keeps it when `CscGlobalUrl`, `ApiKey` and `BearerToken` are unchanged and otherwise disposes it and makes a new one at the next use. Inside it are **two** `HttpClient`s from `HttpClientBuilder.Build`, one for the GET calls and one for the POST and PUT calls, because the toolkit sets retries per `HttpClient` |
+| Construction | One `CscGlobalClient` per configuration, kept by the plugin and reused. `Initialize` keeps it when `CscGlobalUrl`, `ApiKey` and `BearerToken` are unchanged and otherwise disposes it and makes a new one at the next use. Inside it is **one** `HttpClient` from `HttpClientBuilder.Build` and one `JsonApiClient` over it, used for every call (C:97-100); disposing the client disposes the `HttpClient` (C:104-107) |
 | Settings | `CscGlobalConfig.CscGlobalUrl`, `ApiKey`, `BearerToken`. Only the scheme and host of the URL are used: a path in it was never sent (`HttpClient` dropped it for a path starting with `/`), and `JsonApiClient` would have appended to it |
 | Address | `HttpClientBuilder` refuses plain http. `AllowInsecureHttp` is set, which lets it through for `localhost` and loopback addresses only, with a Warning; **there is no switch for another host** (section 14, Q19) |
-| Authentication | Two `HeaderAuthenticator`s combined in `JsonApiClient.AuthHeaders`: `Authorization: Bearer {token}` (the token parsed as `HttpClient` parsed it, so blanks around it are dropped) and `apikey: {key}`. `OnUnauthorized` is not set: a 401 is an error, as before |
-| Request body | The model serialized with `JsonConvert.SerializeObject` (default settings), as before, so null properties are sent; handed to `JsonApiClient` as a `JsonNode`; sent as UTF-8 with `Content-Type: application/json; charset=utf-8` |
-| Kept by a handler | `JsonApiClient` has no setting for four things the CA has always received, so a `DelegatingHandler` added through `HttpOptions.AuthenticationHandlers` restores them: the body text as Newtonsoft writes it (the toolkit escapes `+ & < > '` and every character outside ASCII as `\uXXXX`); the empty `text/plain; charset=utf-8` body of the revoke PUT (the toolkit sends no content); no `User-Agent` (the toolkit adds `CAPlugin-Toolkit/0.1` and cannot be told not to); `Accept` before `Authorization` and `apikey` |
+| Authentication | Two `HeaderAuthenticator`s in one `CompositeAuthenticator(bearer, apiKey)`, set as `JsonApiClient.Authenticator` (C:80-82, C:100): `Authorization: Bearer {token}` (the token parsed as `HttpClient` parsed it, so blanks around it are dropped) and `apikey: {key}`. The credentials are fixed: a 401 is an error, as before. Both values are also registered with the toolkit's `Redactor` (C:75-76) |
+| How a call is sent | Every call is one `ApiRequest(method, path, operation)` given to `JsonApiClient.SendAsync` (C:311-320), with `Retry`, `Tolerate`, `RawBody` and `RawContentType` set per call |
+| Request body | The plugin serializes the model itself with `JsonConvert.SerializeObject` (default settings), as before, so null properties are sent, and hands the text to the toolkit as `ApiRequest.RawBody` with `RawContentType = "application/json"` (C:315-316); it no longer goes through a `JsonNode`. A GET has no body (`RawBody` null). The revoke PUT has `RawBody = ""` with `RawContentType = "text/plain"`: the empty text body it has always carried (C:247, C:315-316) |
+| User-Agent | None: `HttpOptions.UserAgent = null` (C:89) |
+| Kept by a handler | **One** thing: the order of the request headers. `JsonApiClient` adds the authenticator's headers before `Accept` and has no setting for the order, so a small `DelegatingHandler` (`HeaderOrderHandler`, C:403-418), added through `HttpOptions.AuthenticationHandlers` (C:95), takes `Authorization` and `apikey` off the request and adds them again, which leaves `Accept` first. It changes no header value and touches nothing else. The body text, the empty revoke body and the missing `User-Agent`, which a handler restored in stage M3, are now toolkit settings (`RawBody`, `RawContentType`, `UserAgent`) |
 | Response body | `ApiJson.Deserialize<T>`. An empty body or the literal `null` gives null and so `InvalidOperationException`, as before; a body that is not the expected JSON throws Newtonsoft's exception, as before (the toolkit's `CaApiException` is unwrapped) |
-| Timeout | `HttpOptions.Timeout` = 100 seconds on both `HttpClient`s: the value `HttpClient` applied before by default. It covers one call **including** its retries and the waits between them. The toolkit's own default is 60 seconds |
-| Retries, GET (get certificate, custom fields, list) | The toolkit's defaults: up to 4 attempts in all, after 408, 429, 502, 503, 504, or when the CA cannot be reached. Not after 500, 501 or any other status. Waits of about 0.5, 1 and 2 seconds; a `Retry-After` header is followed up to 30 seconds. Nothing is logged when a request is repeated |
-| Retries, POST and PUT (registration, renewal, reissue, revoke) | **None** (`RetryOptions.MaxAttempts = 1`). The toolkit would repeat any method after a 429 and a PUT also after 408, 502, 503, 504 and a connection failure; its documentation does not say a request is repeated only when it provably never reached the CA |
+| Timeout | `HttpOptions.Timeout` = 100 seconds (`CallTimeout`, C:46, C:87): the value `HttpClient` applied before by default. It covers one call **including** its retries and the waits between them. The toolkit's own default is 60 seconds |
+| Retries, GET (get certificate, custom fields, list) | `ApiRequest.Retry = true` (C:207, 225, 282), which leaves the toolkit's defaults: up to 4 attempts in all, after 408, 429, 502, 503, 504, or when the CA cannot be reached. Not after 500, 501 or any other status. Waits of about 0.5, 1 and 2 seconds; a `Retry-After` header is followed up to 30 seconds. Nothing is logged when a request is repeated. The client sets none of these numbers; they are as recorded in stage M3. Tests replace the wait through `HttpOptions.Retry.Delay` (C:94) |
+| Retries, POST and PUT (registration, renewal, reissue, revoke) | **None**: `ApiRequest.Retry = false` on each of the four (C:115, 145, 178, 247), on the same `HttpClient` as the GET calls. The toolkit would repeat any of them after a 429, and the PUT also after 408, 502, 503, 504 and a connection failure, and none of those proves the CA did not act on the request (C:28-31) |
 | Redirects | Not followed: a 3xx answer is an error. Before, `HttpClientHandler` followed it |
 | Cancellation | Every call takes a `CancellationToken`; a cancelled token throws `OperationCanceledException` |
-| 400 handling | Unchanged: registration, renewal, reissue and revoke get the 400 back (`tolerate`) and parse `{ code, description, value }` |
+| 400 handling | Unchanged: registration, renewal, reissue and revoke get the 400 back (`ApiRequest.Tolerate`) and parse `{ code, description, value }` |
 | Other non-2xx | The same exception type and wording as before (`HttpRequestException`; for get certificate and custom fields the text of `EnsureSuccessStatusCode` with the standard reason phrase), with the toolkit's `CaApiException` as inner exception. The response body in the message is the toolkit's excerpt: at most 512 characters, redacted |
 | CA not reached, or no answer in time | `HttpRequestException` with the toolkit's text (`{operation} could not reach the CA: {reason}`, `{operation} timed out.`) and the `CaApiException` inside |
 
-Bytes on the wire, compared between the client at `dd5696f` and the new one against a raw TCP listener on loopback
-(a scratch program, not in the repository): the three GET requests and the revoke PUT are **identical byte for byte**;
-the three POST requests differ only in `charset=us-ascii` becoming `charset=utf-8` and, where a value has a character
-outside ASCII, in that character arriving as UTF-8 where it arrived as `?`. Field order and null fields are identical.
+Bytes on the wire, measured in stage M3 for the client of that stage (two `HttpClient`s, on preview.5), compared between
+the client at `dd5696f` and the new one against a raw TCP listener on loopback (a scratch program, not in the
+repository): the three GET requests and the revoke PUT are **identical byte for byte**; the three POST requests differ
+only in `charset=us-ascii` becoming `charset=utf-8` and, where a value has a character outside ASCII, in that character
+arriving as UTF-8 where it arrived as `?`. Field order and null fields are identical. **This was not measured again when
+this section was corrected** for the client as it is now (one `HttpClient`, `RawBody`); section 11 says what the client
+tests assert about each request.
+
 
 What the client logs now:
 
@@ -555,6 +651,9 @@ The API key and bearer token are never written to a logger directly. The followi
 | Flow step details and failure reasons, logged at Trace and copied into `StatusMessage` / `EnrollmentContext` | Trace / result | F:36-178, P:583-596 |
 
 Nothing is redacted anywhere. A bearer token or key could reach a log only if the CA echoed it in an error body.
+
+Since stage M4 the subject and issuer of each parsed certificate are no longer logged (the row for P:947): that line
+was written by the plugin's own parser, which is gone.
 
 ---
 
@@ -594,6 +693,13 @@ as sent (field order, null fields, UTF-8); which calls are repeated and how ofte
 and how revoke reads a 400 (D1, D2). Still not covered: the real CA; the 100-second timeout; the waits between retries
 and `Retry-After`; what any log line contains (the logger is the static `LogHandler`); proxy and TLS behaviour; a
 redirect; `net10.0`.
+
+Since stage M4 (`dotnet test` on 2026-12-03: **490 passed**, from 349 before the stage): no test was removed or changed.
+141 cases were added in three new classes: `StatusMapTests` (42), `RequestIdTests` (50) and `CertificateChainTests`
+(49).
+ Now covered, from the list above: status words in another case; `Initial` and `Pending` through get single record;
+a request id longer than 36 characters on every path. Still not covered: the real CA; whether the CA ever sends a
+certificate in a form other than PEM text; a status word the CA sends that the tests do not name.
 
 ---
 
@@ -648,6 +754,9 @@ Listed, not fixed. "Serious" marks the ones most likely to hurt in production.
 | D43 | A path in `CscGlobalUrl` is silently ignored: `https://host/anything` sends to `https://host/dbs/api/v2/...`. Kept in stage M3 | C:61, C:290 |
 | D44 | If the CA quotes the request back in an error (its error has a `value` field), the CSR reached the logs and the requester inside the error text. Since stage M3 the CSR that was sent is replaced before the text is logged or thrown, but not when the CA returns it with JSON escapes inside it, and not in the `description` the plugin copies into `StatusMessage` | C:71, C:81, RM:158-166 |
 | D45 | The plugin has no way to dispose its client when the Gateway unloads it (`IAnyCAPlugin` has no such call); the last client lives until the process ends | P |
+| D46 | In the renew-or-reissue decision a stored id shorter than 36 characters is not refused: the lookup step fails with the framework's `Substring` text, which is shown to the requester, the fallback runs, and a **renewal is then sent to the CA with the short id** (a reissue is refused). Found in stage M4; kept, part of D17 | P (decision and renewal), `StoredRequestId.cs` |
+| D47 | `ExportCollectionToPem` in the plugin class is private and never called. Found in stage M4; left | P |
+| D48 | Restore and build warn NU1902 and NU1903: System.Security.Cryptography.Pkcs 8.0.0, which arrives through Keyfactor.PKI 8.1.1, has known moderate and high severity advisories (GHSA-2fmv-rv2c-59x7, GHSA-846f-f764-76mx). Present before stage M4; not caused by the toolkit packages. Noted in stage M4; not changed (rule 12) | `Directory.Packages.props` |
 
 ---
 
@@ -729,6 +838,11 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Get single record: failure text (stage M3, from removing the blocking wait, D3) | `Error Occurred getting single cert One or more errors occurred. ({reason})` | `Error Occurred getting single cert {reason}`. Still no inner exception (D4) | Proposed | 2026-12-03 |
 | Connection settings missing (stage M3, D8), from the client reading `CscGlobalConfig` | `ApiKey` missing: Error `CA connection data is missing required key 'ApiKey'…`, no request, `NullReferenceException` at the first call. `CscGlobalUrl` or `BearerToken` missing: `KeyNotFoundException`. `CAConnectionData` null: Error `CA connection data is null…`, then `NullReferenceException` | A missing value is an empty one. `CscGlobalUrl` missing or empty: `UriFormatException` at the first operation that needs the CA (as an empty URL always gave). `ApiKey` or `BearerToken` missing: **the request is sent** with an empty `apikey` header or `Authorization: Bearer`, as an empty value always was. The two Error lines are no longer written | Proposed | 2026-12-03 |
 | Cancellation during synchronize (stage M3) | The Gateway's token was looked at only between records | It is also passed to the list request: cancelling while the CA is answering ends the request with `OperationCanceledException` | Proposed | 2026-12-03 |
+| Toolkit packages (stage M4) | Keyfactor.CAPlugin.Toolkit.Abstractions arrived only through the other toolkit packages; Keyfactor.CAPlugin.Toolkit.Pki was not referenced | Both referenced by the plugin at 0.1.0-preview.7 (`StatusMap` is in Abstractions; `CaRequestId` and `CertificateChain` are in Pki). Pki depends on Abstractions only, so no other package or version changed: Keyfactor.PKI stays 8.1.1 and the Gateway SDK 3.1.0. The toolkit's Gateway, Core and Testing packages are not referenced | Decided (named in the M4 prompt) | 2026-12-03 |
+| Certificate forms the old parser did not read (stage M4, section 6.13) | Base64 DER without PEM lines, a PKCS#7 bundle in base64, PEM with indented lines or with blanks in place of line breaks: no certificate found. Synchronize skipped the record with a Warning; get single record returned an empty certificate | `CertificateChain.Parse` reads them: synchronize queues the record and get single record returns the certificate. There is no switch to refuse them, and refusing them would need the plugin's own PEM matching again | Proposed | 2026-12-03 |
+| A certificate beside a block whose text is not base64 (stage M4, section 6.13) | The bad block was skipped with a Warning and the certificate beside it was used | No certificate: `""`, so synchronize skips the record with a Warning and get single record returns an empty certificate. The toolkit cannot take such text apart (`PemHelpers.SplitCertificates` throws `FormatException`) | Proposed | 2026-12-03 |
+| Log lines of certificate parsing (stage M4). `Empty PEM input.` (Warning) and `End-entity certificate exported successfully.` (Trace) are unchanged | Trace `Imported certificate: Subject='…', Issuer='…'` for each certificate and `Skipping empty PEM block.`; Warning `Invalid Base64 inside a PEM block; skipping this block.`, `DER payload failed to parse as X509; skipping this block.`, `Unexpected error while parsing a PEM block; skipping this block.`, `Could not determine end-entity certificate from the provided chain.`; Error `Failed to export end-entity certificate.`; Warning `No valid certificate blocks found in input.` without an exception | None of the per-block lines. Warning `No valid certificate blocks found in input.` now carries the toolkit's exception and is written for every text that yields no certificate. New Warning `The certificate text was not a single clean chain ({the toolkit's reason}); using the first certificate in it that can be the end-entity.` when the old answer was kept for text the toolkit refuses | Proposed | 2026-12-03 |
+| Toolkit behaviour **not** adopted in M4; the old result is kept until decided | Status words matched exactly: `active`, `PENDING`, ` ACTIVE` are FAILED (11) (D29). `Initial` is INITIALIZED (20) and `Pending` INPROCESS (30). A stored id is read as its first 36 characters whatever follows, and refused when shorter. Text without a certificate gives `""`; several possible end-entity certificates give the first (D28); a block that is empty or not a certificate is skipped | The toolkit would: match a status word without regard to case and to blanks around it, so those three would be GENERATED (40), INPROCESS and GENERATED, and such records would be synchronized; know one pending state only; read a stored id shorter than 36 characters as one part and not refuse it; split a stored id at any pipe; throw `CaPluginException` for text without a certificate and for several possible end-entity certificates, and `FormatException` or `CryptographicException` for a block that holds no certificate | Proposed | 2026-12-03 |
 | Toolkit behaviour **not** adopted in M3; the old request is kept until decided | Body text as Newtonsoft writes it; null properties sent; revoke PUT with an empty `text/plain; charset=utf-8` body; no `User-Agent`; `Accept`, `Authorization`, `apikey` in that order; a path in `CscGlobalUrl` not sent; blanks around the bearer token dropped | The toolkit would: escape `+ & < > '` and every character outside ASCII in the body as `\uXXXX` (`JsonApiClient`); leave null properties out (`ApiJson.Serialize`); send the PUT with no content and no `Content-Type`; add `User-Agent: CAPlugin-Toolkit/0.1`; send `Authorization` and `apikey` before `Accept`; append the request path to a path in the URL; send the bearer token with its blanks | Proposed | 2026-12-03 |
 
 ---
@@ -761,3 +875,7 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q22 | Does the CSC API send 429 or `Retry-After`, and does a 429 on a registration, renewal, reissue or revoke always mean the request was not acted on? Until that is known those four are not retried. |
 | Q23 | Does the Gateway call `Initialize` again on a plugin object that is in use? If it does with changed credentials, the old client is disposed and a call still running on it is aborted. |
 | Q24 | May `ApiKey` and `BearerToken` now accept `env:` and `file:` references (`Sources`), since the client reads them from the settings class? They are still declared `Literal`. |
+| Q25 | Does the CSC API ever return the `certificate` field as anything but base64 of PEM text (bare base64 DER, PKCS#7)? Since stage M4 such a record would be synchronized where it was skipped (section 6.13). |
+| Q26 | Should a status word in another case, or with blanks around it, be accepted as the toolkit's `StatusMap` does (D29, Q10)? Until decided the plugin refuses it as before. |
+| Q27 | From stage M5 the base class works with `CertStatus`, which has one pending state. Must get single record keep reporting INITIALIZED (20) for `Initial` and INPROCESS (30) for `Pending`, and does the toolkit's Gateway package offer a way to? |
+
