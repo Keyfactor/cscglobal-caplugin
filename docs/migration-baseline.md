@@ -597,6 +597,68 @@ null certificate is still to be checked against a Gateway sandbox before release
 Not observed: anything against a real Gateway, in particular what it does with a null certificate where it had `""`
 and with the other exception types.
 
+### 6.16 Revoke since stage M5 (run 3)
+
+The plugin's own `Revoke` is gone. The Gateway reaches the base class's `Revoke`, which calls the hook `RevokeAsync`.
+The hook keeps the reading of the stored id (`StoredRequestId`, section 5.1), the one call to the CA
+(`PUT /dbs/api/v2/tls/revoke/{UUID}`, empty body, sent once, section 9.1), the reading of the answer
+(`RequestManager.GetRevokeResult`, D1 unchanged) and the Trace line `Revoke Response`. Neither the serial number nor
+the reason is sent, as before (section 8). Deleted from the plugin: the `try/catch` with its Error line and its plain
+`Exception`, the `Enabled` check with its Warning and its `InvalidOperationException`, the plugin's own flow
+(`FlowLogger.Begin(Logger, "Revoke")` and the step `SubmitRevokeCertificate`), the Debug entry and exit lines, and the
+Information lines `Starting Revoke for CA request ID {id}, reason {n}` and `Revoke succeeded for CA request ID {id}`.
+
+**What the base class does around the hook**, observed by running the plugin through `IAnyCAPlugin` with a mocked
+client and a capturing logger; the documentation gives only the summaries of `RevokeAsync`, `GuardRevocations`,
+`RevocationReasons` and `OwnsRecordAsync`:
+
+| Step, in order | What it does | Here |
+|---|---|---|
+| Configuration | Before `Initialize`: `CaConfigurationException` "The plugin has not been configured.", Error line | Cannot be switched off |
+| `Enabled`, from the base class's binding (names without regard to case) | `false`: `CaBusinessException` "The CA plugin is disabled (Enabled=false). Enable it in the CA configuration."; no CA call | Cannot be switched off |
+| Audit line | Information `AUDIT revoke target={id as passed} outcome=Attempted serial={serial} reason={n}`; later `outcome=Succeeded` (Information), `outcome=Refused {text}` (Information) or `outcome=Failed {text}` (Warning) | Cannot be switched off (`CreateAuditSink` can be overridden; it is not documented) |
+| `check-reason` | With `RevocationReasons` set, refuses a reason the map does not hold | **Not set**, so every reason passes, also numbers that are no RFC 5280 reason (7, 99) |
+| `pre-check` (the guard), only when `GuardRevocations` is true, which is the default | Calls the hook `GetRecordAsync`: **one more `GET /tls/certificate/{UUID}`**. Record revoked: returns 50 without calling `RevokeAsync`. Record not issued (`Initial`, `Pending`, an unknown word): `CaBusinessException` "Record '{id}' is {status}, not issued, so it cannot be revoked." A failed read (404, CA error) fails the revocation. Then `OwnsRecordAsync` | **Switched off**: `GuardRevocations` is overridden to return false. No record is read, nothing is refused, as before (Q15 stays open) |
+| `revoke` | Calls the hook. The hook returns: the Gateway gets **50**. The hook throws: the exception goes to the Gateway as thrown, Error `[revoke:{id}] failed in step 'revoke': {message}` with the exception; a `CaBusinessException` is logged at Information as a refusal; `OperationCanceledException` at Warning | The hook has no return value, so it cannot hand back FAILED (11) |
+
+The reason reaches the hook as an `int`; the Gateway's `uint` is converted without a check (4294967295 arrives as -1).
+A null id reaches the hook as given. The token the hook is handed cannot be cancelled.
+
+**Which settings the hook uses.** As in 6.15: the plugin's one client, built from the exact-case binding of
+`Initialize`, and not the settings the hook is handed.
+
+| Outcome (6.11, 8) | Before | Now | Same for the Gateway? |
+|---|---|---|---|
+| 2xx with any JSON object | Returns 50; one `PUT /tls/revoke/{UUID}` | Returns 50; the same one call | Same |
+| Each reason: 0 to 10, and numbers that are no reason (99, 4294967295) | Not sent, not checked; returns 50 | Not sent, not checked; returns 50; the same one call | Same |
+| Serial number null, empty or any text | Not sent, not read | Not sent; written to the audit line | Same |
+| Stored id longer than 36 characters (UUID then text, UUID then pipe; section 5.1) | The UUID is sent | The UUID is sent | Same |
+| Already revoked at the CA | Not known to the plugin: the PUT is sent and the CA's answer decides (400 with a description in the only test that names it) | The same: the PUT is sent. The guard, which would answer 50 without the PUT, is off | Same |
+| Not issued yet at the CA | The PUT is sent; the CA's answer decides | The same; the guard, which would refuse it, is off | Same |
+| 400 with a `description` | `Exception("Revoke Failed with message Revoke Failed with message {description}")`, no inner | **`HttpRequestException`** `Revoke Failed with message {description}`, as the plugin throws it; the same one call | **Differs**: type, the repeated prefix is gone (Decided, Q34) |
+| 400 with a JSON error that has no `description` | **Returns FAILED (11)**; Warning | **`HttpRequestException`** `Revoke Failed: CSC Global refused the revocation without a description`; the Warning is unchanged; the same one call | **Differs**: an exception where a status number was returned (D2). Returning from the hook would give 50 |
+| Null response from the client (mock only) | Returns FAILED (11) | **`HttpRequestException`** `Revoke Failed: CSC Global returned no response` | **Differs**, as the row above |
+| 400 with an empty or `null` body | Returns 50 (D1) | Returns 50 (D1 not fixed) | Same |
+| Other status from the CA, or no answer | `Exception("Revoke Failed with message Revoke request failed with status code {code}: {body}")`, no inner | **The client's `HttpRequestException`** `Revoke request failed with status code {code}: {body}` with the toolkit's `CaApiException` inside; sent once, not repeated | **Differs**: type, prefix gone, inner kept (Decided) |
+| 2xx with body `null` | `Exception("Revoke Failed with message Revoke request succeeded but the response body could not be parsed")` | **`InvalidOperationException`** with that text without the prefix | **Differs** (Decided) |
+| 400 whose body is not JSON | `Exception("Revoke Failed with message {the JSON reader's text}")` | **`JsonReaderException`** as the client throws it (the client's own test; not run through the plugin) | **Differs** (Decided) |
+| Id null, empty or shorter than 36 | `Exception("Revoke Failed with message CA request ID '…' is missing or too short to contain a valid UUID (Parameter 'caRequestID')")`; no CA call | **`ArgumentException`** `CA request ID '…' is missing or too short to contain a valid UUID (Parameter 'caRequestID')`; no CA call | **Differs**: type, prefix gone (Decided) |
+| `CscGlobalUrl` missing or empty | `Exception("Revoke Failed with message Invalid URI: The URI is empty.")` | **`UriFormatException`** `Invalid URI: The URI is empty.` | **Differs** (Decided) |
+| CA disabled (`Enabled` = `false`) | `InvalidOperationException` "The CSC Global CA is in the Disabled state. Enable it to perform revocations."; Warning; no CA call | **`CaBusinessException`** "The CA plugin is disabled (Enabled=false). Enable it in the CA configuration."; Information; no CA call | **Differs**: type and text. Still a refusal without a CA call |
+| `enabled` = `false` in another case | Ignored: the certificate was revoked | **Refused** as above, because the base class binds the name; enroll and synchronize still run | **Differs** |
+| Before `Initialize` | With a real client: `Exception("Revoke Failed with message Invalid URI: The URI is empty.")` | **`CaConfigurationException`** "The plugin has not been configured.", Error line | **Differs** |
+| Cancellation | No token; none could arrive | The token cannot be cancelled; the hook passes it to the client | Same |
+| Logging | Debug entry and exit; Information `[Revoke:{id}] begin` and `end` and Debug `step SubmitRevokeCertificate …` (the plugin's flow, section 14); Information `Starting Revoke for CA request ID {id}, reason {n}` and `Revoke succeeded for CA request ID {id}`; Trace `Revoke Response`; Warning for a failure without a description; on failure Error `Revoke Failed for CA request ID {id} with message {message}` with the exception | Trace `Revoke Response` and the Warning unchanged. From the base class: Information `[revoke:{id}] begin` and `end ({n} ms)`; Information `AUDIT revoke target={id} outcome=Attempted serial={serial} reason={n}` and `outcome=Succeeded …`, or Warning `outcome=Failed {message}`; Debug `step check-reason OK` and `step revoke OK` (both written before the hook runs). On failure Error `[revoke:{id}] failed in step 'revoke': {message}` with the exception and Information `end with failure`. Disabled: Information `revoke was refused: …`. The stored id and the serial number are now in the audit lines | Log only |
+
+Three test cases fail on differences that are not decided and were left as they were (AGENTS.md rule 2):
+`CSCGlobalCAPluginTests.Revoke_FailedWithNoErrorDescription_ReturnsFailedStatus` (expects 11, gets the exception) and
+`Revoke_Disabled_ThrowsInvalidOperationException` in `CSCGlobalCAPluginTests` and in `GatewayInterfaceTests` (expect
+`InvalidOperationException` and its text, get `CaBusinessException`). Five cases that expected the plain `Exception`
+or the prefix were changed under the decision of Q34 (section 11).
+
+Not observed: anything against a real Gateway or the real CA; what the Gateway does with each exception type, and
+what it did with a returned 11 (Q7).
+
 ---
 
 ## 7. Status words
@@ -832,6 +894,22 @@ through `IAnyCAPlugin` as the Gateway does: `Initialize` still refuses null argu
 not yet moved read; ping and connection validation return without a call to the CA, enabled or disabled; and every
 operation not yet moved still reaches the plugin's own method. Still not covered: any log line, the real Gateway.
 
+Since stage M5, run 3 (`dotnet test` on 2026-12-03: **513 passed, 3 failed**, 516 cases, from 507 passing before the
+run): no test was removed. Nine cases were added: `GatewayInterfaceTests.Revoke_AnyReason_SendsTheOneRevokeCallAndReturnsRevoked`
+(eight reasons through `IAnyCAPlugin`: one PUT, no other call, 50) and
+`CSCGlobalCAPluginTests.Revoke_ClientThrows_ThrowsTheClientsExceptionWithItsCause`. Five cases were changed under the
+decision of Q34 and renamed: `Revoke_ShortCaRequestId_ThrowsWrappedException` is now
+`Revoke_ShortCaRequestId_ThrowsArgumentException`; `Revoke_ErrorWithDescription_ThrowsWrappedException` is now
+`Revoke_ErrorWithDescription_ThrowsTheRefusalUnwrapped` and also asserts the text; the three cases of
+`RequestIdTests.Revoke_ShortId_FailsWithTheSameTextAndNoCallToTheCa` are now
+`Revoke_ShortId_FailsWithTheArgumentExceptionAndNoCallToTheCa` and expect the text without its prefix. Three cases
+failed at the end of the run and were changed on 2026-12-03, once Q39 and Q40 were answered, to expect the thrown
+refusal and the base class's disabled refusal (the first is now `Revoke_FailedWithNoErrorDescription_ThrowsTheRefusal`,
+the other two `Revoke_Disabled_IsRefusedWithoutCallingTheCa` and `Revoke_Disabled_IsRefusedByTheBaseClass`):
+`CSCGlobalCAPluginTests.Revoke_FailedWithNoErrorDescription_ReturnsFailedStatus` and
+`Revoke_Disabled_ThrowsInvalidOperationException` in `CSCGlobalCAPluginTests` and `GatewayInterfaceTests`. Still not
+covered: any log line, the audit lines, the real Gateway.
+
 ---
 
 ## 12. Defects and risks
@@ -992,6 +1070,13 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Get single record before `Initialize` (stage M5, run 2). The Gateway is not known to do this | Failed at the client: `Exception("Error Occurred getting single cert Invalid URI: The URI is empty.")` | `CaConfigurationException` "The plugin has not been configured.", logged at Error | Proposed | 2026-12-03 |
 | Log lines of get single record (stage M5, run 2). The Trace lines `Keyfactor Ca Id`, `Single Cert`, `File Content`, `Cert String Content` and the Warning for an unknown status word are unchanged | Debug entry and exit lines. On failure Error `Error occurred getting single cert for CA request ID {id}: {message}` with the exception | Information `[get-record:{id}] begin` and `end ({n} ms)`; Debug `step fetch OK`. On failure Error `[get-record:{id}] failed in step 'fetch': {message}` with the exception, and Information `end with failure`; the stored id is no longer in the Error line. Disabled: Information `get-record was refused: …`. Two new Information lines for every lookup | Proposed | 2026-12-03 |
 | Toolkit behaviour **not** adopted in M5 run 2; the old behaviour is kept until decided | Get single record uses the address and credentials bound in exact case, through the plugin's one client. A 404 from the CA is a failure. The renew-or-reissue fallback reads the record without an `Enabled` check and fails with `Error Occurred getting single cert {reason}` | The toolkit would: have the hook use the settings it is handed, bound without regard to case (`cscglobalurl`, `apikey` would bind); have the hook return null for a record the CA does not have, which the base class reports as `CaBusinessException` "The CA has no record '{id}'."; and, were the fallback to call the base class's `GetSingleRecord`, refuse it when disabled and fail the enrollment under the unwrapped text | Proposed | 2026-12-03 |
+| Revoke: exception on failure (stage M5, run 3; section 6.16). Five test cases expected the old type or text; their expectations were changed under the decision | Every failure inside the `try` was `System.Exception` with the text `Revoke Failed with message {reason}` and no inner exception (D4); a refusal with a `description` carried the prefix twice | The exception as it was thrown, with its inner exception: `ArgumentException` for an id that is null, empty or shorter than 36; `HttpRequestException` `Revoke Failed with message {description}` for a refusal with a description; the client's `HttpRequestException` (with `CaApiException` inside) for another status or no answer; `InvalidOperationException`, `JsonReaderException`, `UriFormatException`. No prefix | Decided 2026-12-03 (Q34, which named revoke) | 2026-12-03 |
+| Revoke refused by the CA without a `description`, or a null response (stage M5, run 3; D2) | **Returned FAILED (11)** as an ordinary result, with a Warning | **`HttpRequestException`** `Revoke Failed: CSC Global refused the revocation without a description` (null response: `Revoke Failed: CSC Global returned no response`); the Warning is unchanged. The hook `RevokeAsync` returns nothing and the base class answers 50 whenever it returns, so 11 cannot be handed back; returning would report REVOKED for a refusal. Removes D2 | Decided | 2026-12-03 |
+| Revoke when the CA is disabled (stage M5, run 3) | `InvalidOperationException` "The CSC Global CA is in the Disabled state. Enable it to perform revocations."; Warning `… Rejecting Revoke.`; no CA call | `CaBusinessException` "The CA plugin is disabled (Enabled=false). Enable it in the CA configuration."; Information `revoke was refused: …`; no CA call. No switch | Decided | 2026-12-03 |
+| Revoke with `enabled` = `false` in another case (stage M5, run 3) | The name was ignored and the certificate revoked | Refused as in the row above: the base class reads `Enabled` from its own binding, which matches names without regard to case. Enroll and synchronize, not yet moved, still run | Proposed | 2026-12-03 |
+| Revoke before `Initialize` (stage M5, run 3). The Gateway is not known to do this | Failed at the client: `Exception("Revoke Failed with message Invalid URI: The URI is empty.")` | `CaConfigurationException` "The plugin has not been configured.", logged at Error | Proposed | 2026-12-03 |
+| Log lines of revoke (stage M5, run 3). Trace `Revoke Response` and the Warning `Revoke returned a failed status … with no error description` are unchanged | Debug entry and exit lines; the plugin's flow `Revoke` with the step `SubmitRevokeCertificate`; Information `Starting Revoke for CA request ID {id}, reason {n}` and `Revoke succeeded for CA request ID {id}`; on failure Error `Revoke Failed for CA request ID {id} with message {message}` with the exception | Information `[revoke:{id}] begin` and `end ({n} ms)`; Debug `step check-reason OK` and `step revoke OK`, both before the hook runs, so the time of the call to the CA is in no step. **New audit lines, no documented switch:** Information `AUDIT revoke target={stored id} outcome=Attempted serial={serial} reason={n}` before the call and `outcome=Succeeded …` after it, or Warning `AUDIT … outcome=Failed {message}`. On failure Error `[revoke:{id}] failed in step 'revoke': {message}` with the exception and Information `end with failure`. The id in brackets is the flow's own, not the request id | Proposed | 2026-12-03 |
+| Toolkit behaviour **not** adopted in M5 run 3; the old behaviour is kept until decided | No record is read before a revocation; every reason number is accepted and none is sent; the call uses the address and credentials bound in exact case | The toolkit would by default (`GuardRevocations`) send one more `GET /tls/certificate/{UUID}` before each revocation, answer 50 **without** the PUT for a record already `REVOKED`, refuse with `CaBusinessException` "Record '{id}' is {status}, not issued, so it cannot be revoked." for `Initial`, `Pending` and any word the plugin maps to FAILED (including a word in another case), and fail the revocation when that read fails (404). It is switched off by overriding `GuardRevocations` to false (Q15). With `RevocationReasons` set it would refuse reasons the map lacks; it is left unset. The hook would use the settings it is handed, bound without regard to case | Proposed | 2026-12-03 |
 
 ---
 
@@ -1037,3 +1122,7 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q36 | Stage M5, run 2: get single record is now refused when the CA is disabled (D36 goes away), by the base class's reading of `Enabled`. Accepted? Does the Gateway look a record up for a disabled CA, for example to finish a pending order? **Answered 2026-12-03: accepted (section 14); the refusal with `CaBusinessException` fixes D36. Whether the Gateway looks a record up for a disabled CA was not checked.** |
 | Q37 | Stage M5, run 2: should a 404 from the CA become "no such record" (the hook returns null, the Gateway gets `CaBusinessException` "The CA has no record …") in place of the `HttpRequestException` it is now? The old code made no such distinction. |
 | Q38 | Stage M5, run 2: the renew-or-reissue fallback still reads the record with the old wrapping and without the base class, to leave enrollment as it was until its own run. Keep that until then? |
+| Q39 | Stage M5, run 3: the hook `RevokeAsync` returns nothing and the base class answers REVOKED (50) whenever it returns, so the FAILED (11) the plugin returned for a refusal without a `description` (D2, Q7) cannot be kept. The hook now throws `HttpRequestException` there, and one test case that expects 11 fails. Accept the exception (then D2 is closed and the expectation changes), or does the toolkit need a way to return a failed status from a revocation? **Answered 2026-12-03: the throw is accepted; the test now expects it.** |
+| Q40 | Stage M5, run 3: revoke on a disabled CA is refused by the base class with `CaBusinessException` and its own text, where the plugin threw `InvalidOperationException` "The CSC Global CA is in the Disabled state. Enable it to perform revocations." Two test cases expect the old type and text and fail. Accept, as for get single record (Q36)? **Answered 2026-12-03: the base class's refusal and text are accepted, for every operation; a later run may update an expectation that fails for this reason alone.** |
+| Q41 | Stage M5, run 3: the base class writes `AUDIT revoke …` lines at Information and Warning with the stored id, the serial number and the reason, through the plugin's logger. Accepted, and is the plugin's log the place for them? `CreateAuditSink` and `IAuditSink` are not documented. |
+| Q42 | Stage M5, run 3: the revocation guard is switched off to keep the calls to the CA as they were (Q15). Should it be switched on later? It would add a GET per revocation, answer an already revoked certificate without asking the CA to revoke, and refuse an order the plugin maps to FAILED, which today includes every status word it does not know (Q10). |

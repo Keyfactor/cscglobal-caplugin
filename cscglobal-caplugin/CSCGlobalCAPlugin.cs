@@ -27,9 +27,10 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
 /// <summary>
 ///     The CSC Global plugin on the toolkit's <see cref="CAPluginBase{TConfig}" />. Stage M5 moves it one operation
-///     at a time: connection validation, ping and get single record run in the base class and reach the hooks
-///     <see cref="ValidateAsync" />, <see cref="PingAsync" /> and <see cref="GetRecordAsync" />. Every other
-///     operation is still the plugin's own method, marked "moved in a later M5 run".
+///     at a time: connection validation, ping, get single record and revoke run in the base class and reach the
+///     hooks <see cref="ValidateAsync" />, <see cref="PingAsync" />, <see cref="GetRecordAsync" /> and
+///     <see cref="RevokeAsync" />. Every other operation is still the plugin's own method, marked "moved in a
+///     later M5 run".
 /// </summary>
 /// <remarks>
 ///     The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
@@ -353,55 +354,44 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
         Logger.LogInformation($"Sync queued {queuedCount} certificate(s), skipped {skippedCount}");
     }
 
-    // moved in a later M5 run
-    public new async Task<int> Revoke(string caRequestID, string hexSerialNumber, uint revocationReason)
+    /// <summary>
+    ///     The record is not read before a revocation: the plugin never asked the CA for it first, and the CA makes
+    ///     its own checks and answers 400 for an order it will not revoke.
+    /// </summary>
+    protected override bool GuardRevocations => false;
+
+    /// <summary>
+    ///     Revoke: the base class's <c>Revoke</c> calls this hook. One <c>PUT /tls/revoke/{UUID}</c>, sent once;
+    ///     <paramref name="hexSerial" /> and <paramref name="reason" /> are not sent, as they never were.
+    /// </summary>
+    /// <remarks>
+    ///     As in <see cref="GetRecordAsync" />, the CA is asked through the plugin's one client, built from the
+    ///     settings as <see cref="Initialize" /> bound them in exact case, and not from <paramref name="config" />.
+    /// </remarks>
+    protected override async Task RevokeAsync(CscGlobalConfig config, string id, string hexSerial, int reason,
+        CancellationToken ct)
     {
-        Logger.MethodEntry(LogLevel.Debug);
-        using var flow = FlowLogger.Begin(Logger, "Revoke");
+        if (!StoredRequestId.TryReadUuid(id, out var uuid))
+            throw new ArgumentException($"CA request ID '{id}' is missing or too short to contain a valid UUID", "caRequestID");
 
-        if (!Enabled)
-        {
-            Logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Rejecting Revoke.");
-            throw new InvalidOperationException("The CSC Global CA is in the Disabled state. Enable it to perform revocations.");
-        }
+        var revokeResponse = await CscGlobalClient.SubmitRevokeCertificateAsync(uuid, ct);
 
-        try
-        {
-            Logger.LogInformation($"Starting Revoke for CA request ID {caRequestID}, reason {revocationReason}");
-            if (!StoredRequestId.TryReadUuid(caRequestID, out var uuid))
-                throw new ArgumentException($"CA request ID '{caRequestID}' is missing or too short to contain a valid UUID", nameof(caRequestID));
+        Logger.LogTrace("Revoke Response: {Summary}", DescribeResponse(revokeResponse));
 
-            var revokeResponse = await flow.StepAsync("SubmitRevokeCertificate",
-                () => CscGlobalClient.SubmitRevokeCertificateAsync(uuid, CancellationToken.None));
+        if (_requestManager.GetRevokeResult(revokeResponse) != (int)EndEntityStatus.FAILED)
+            return;
 
-            Logger.LogTrace("Revoke Response: {Summary}", DescribeResponse(revokeResponse));
+        if (!string.IsNullOrEmpty(revokeResponse?.RegistrationError?.Description))
+            throw new HttpRequestException(
+                $"Revoke Failed with message {revokeResponse?.RegistrationError?.Description}");
 
-            var revokeResult = _requestManager.GetRevokeResult(revokeResponse);
-
-            if (revokeResult == (int)EndEntityStatus.FAILED)
-            {
-                if (!string.IsNullOrEmpty(revokeResponse?.RegistrationError?.Description))
-                {
-                    flow.FailStep("SubmitRevokeCertificate", revokeResponse?.RegistrationError?.Description ?? "Unknown error");
-                    throw new HttpRequestException(
-                        $"Revoke Failed with message {revokeResponse?.RegistrationError?.Description}");
-                }
-
-                Logger.LogWarning($"Revoke returned a failed status for CA request ID {caRequestID} with no error description");
-            }
-            else
-            {
-                Logger.LogInformation($"Revoke succeeded for CA request ID {caRequestID}");
-            }
-
-            Logger.MethodExit(LogLevel.Debug);
-            return revokeResult;
-        }
-        catch (Exception e)
-        {
-            Logger.LogError(e, $"Revoke Failed for CA request ID {caRequestID} with message {e?.Message}");
-            throw new Exception($"Revoke Failed with message {e?.Message}");
-        }
+        // The CA refused and said nothing about why, or there was no answer to read. The plugin used to hand the
+        // Gateway FAILED (11) as an ordinary return value here (defect D2). The hook has no return value, and
+        // returning from it reports the certificate as revoked (50), so the failure is thrown.
+        Logger.LogWarning($"Revoke returned a failed status for CA request ID {id} with no error description");
+        throw new HttpRequestException(revokeResponse == null
+            ? "Revoke Failed: CSC Global returned no response"
+            : "Revoke Failed: CSC Global refused the revocation without a description");
     }
 
     // moved in a later M5 run

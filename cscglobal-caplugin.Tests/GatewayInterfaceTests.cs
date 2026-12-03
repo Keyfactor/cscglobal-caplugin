@@ -14,10 +14,10 @@ namespace CscGlobalCAPluginTests;
 
 /// <summary>
 ///     The plugin as the Gateway calls it, through <see cref="IAnyCAPlugin" />, since the class derives from the
-///     toolkit's base class (stage M5). Connection validation and ping run in the base class. Every other operation
-///     must still reach the plugin's own method and not the base class's, which the other tests cannot show: they
-///     call the plugin class directly. Every expectation is what the plugin did before stage M5
-///     (docs/migration-baseline.md, section 6).
+///     toolkit's base class (stage M5). Connection validation, ping, get single record and revoke run in the base
+///     class. Every other operation must still reach the plugin's own method and not the base class's, which the
+///     other tests cannot show: they call the plugin class directly. Every expectation is what the plugin did
+///     before stage M5 (docs/migration-baseline.md, section 6), or a change section 14 records as Decided.
 /// </summary>
 public class GatewayInterfaceTests
 {
@@ -164,13 +164,38 @@ public class GatewayInterfaceTests
         Assert.Equal("The CA plugin is disabled (Enabled=false). Enable it in the CA configuration.", thrown.Message);
     }
 
-    [Fact]
-    public async Task Revoke_Disabled_ThrowsInvalidOperationException()
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    [InlineData(3u)]
+    [InlineData(4u)]
+    [InlineData(5u)]
+    [InlineData(6u)]
+    [InlineData(9u)]
+    [InlineData(99u)]
+    public async Task Revoke_AnyReason_SendsTheOneRevokeCallAndReturnsRevoked(uint reason)
     {
+        // Moved in stage M5, run 3. No reason is sent and none is refused; the record is not read first.
+        var uuid = Guid.NewGuid().ToString();
+        var client = new Mock<ICscGlobalClient>(MockBehavior.Strict);
+        client.Setup(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models.RevokeResponse());
+
+        var status = await MakePlugin(client).Revoke(uuid, "AB12", reason);
+
+        Assert.Equal((int)EndEntityStatus.REVOKED, status);
+        client.Verify(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Revoke_Disabled_IsRefusedByTheBaseClass()
+    {
+        // Decided 2026-12-03 (Q40): the base class's refusal, where the plugin threw InvalidOperationException.
         var plugin = MakePlugin(enabled: "false");
-        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var thrown = await Assert.ThrowsAsync<CaBusinessException>(() =>
             plugin.Revoke(Guid.NewGuid().ToString(), "AB12", 0));
-        Assert.Equal("The CSC Global CA is in the Disabled state. Enable it to perform revocations.", thrown.Message);
+        Assert.Equal("The CA plugin is disabled (Enabled=false). Enable it in the CA configuration.", thrown.Message);
     }
 
     [Fact]

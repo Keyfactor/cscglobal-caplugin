@@ -558,10 +558,12 @@ public class CSCGlobalCAPluginTests
     // ---------------------------------------------------------------------
 
     [Fact]
-    public async Task Revoke_ShortCaRequestId_ThrowsWrappedException()
+    public async Task Revoke_ShortCaRequestId_ThrowsArgumentException()
     {
+        // Since stage M5 the failure reaches the Gateway as it was thrown, not wrapped in a plain Exception.
         var plugin = MakePlugin();
-        await Assert.ThrowsAsync<Exception>(() => plugin.Revoke("short", "AB12", 0));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => plugin.Revoke("short", "AB12", 0));
+        Assert.Equal("caRequestID", error.ParamName);
     }
 
     [Fact]
@@ -578,8 +580,10 @@ public class CSCGlobalCAPluginTests
     }
 
     [Fact]
-    public async Task Revoke_ErrorWithDescription_ThrowsWrappedException()
+    public async Task Revoke_ErrorWithDescription_ThrowsTheRefusalUnwrapped()
     {
+        // Since stage M5 the plugin's HttpRequestException reaches the Gateway as it was thrown. It used to be
+        // wrapped in a plain Exception whose text repeated the prefix.
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
         mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new RevokeResponse
@@ -588,31 +592,54 @@ public class CSCGlobalCAPluginTests
         });
 
         var plugin = MakePlugin(mockClient);
-        await Assert.ThrowsAsync<Exception>(() => plugin.Revoke(uuid, "AB12", 0));
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => plugin.Revoke(uuid, "AB12", 0));
+        Assert.Equal("Revoke Failed with message already revoked", error.Message);
     }
 
     [Fact]
-    public async Task Revoke_FailedWithNoErrorDescription_ReturnsFailedStatus()
+    public async Task Revoke_ClientThrows_ThrowsTheClientsExceptionWithItsCause()
     {
+        // Added in stage M5, run 3: a CA error reaches the Gateway as the client threw it, cause kept (D4).
+        var uuid = Guid.NewGuid().ToString();
+        var cause = new TimeoutException("no answer");
+        var thrown = new HttpRequestException("Revoke request failed with status code 500: boom", cause);
+        var mockClient = new Mock<ICscGlobalClient>();
+        mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>())).ThrowsAsync(thrown);
+
+        var plugin = MakePlugin(mockClient);
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => plugin.Revoke(uuid, "AB12", 0));
+
+        Assert.Same(thrown, error);
+        Assert.Same(cause, error.InnerException);
+        mockClient.Verify(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task Revoke_FailedWithNoErrorDescription_ThrowsTheRefusal()
+    {
+        // Decided 2026-12-03 (Q39): a refusal without a description is thrown, where the plugin used to return FAILED (11).
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
         mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync((RevokeResponse)null!);
 
         var plugin = MakePlugin(mockClient);
-        var status = await plugin.Revoke(uuid, "AB12", 0);
+        var thrown = await Assert.ThrowsAsync<HttpRequestException>(() => plugin.Revoke(uuid, "AB12", 0));
 
-        Assert.Equal((int)EndEntityStatus.FAILED, status);
+        Assert.StartsWith("Revoke Failed: CSC Global ", thrown.Message);
+        mockClient.Verify(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
-    public async Task Revoke_Disabled_ThrowsInvalidOperationException()
+    public async Task Revoke_Disabled_IsRefusedWithoutCallingTheCa()
     {
+        // Decided 2026-12-03 (Q40): the base class's refusal, where the plugin threw InvalidOperationException.
         var mockClient = new Mock<ICscGlobalClient>();
         var data = ValidConnectionData();
         data[Constants.Enabled] = "false";
         var plugin = MakePlugin(mockClient, connectionData: data);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.Revoke(Guid.NewGuid().ToString(), "AB12", 0));
+        var thrown = await Assert.ThrowsAsync<Keyfactor.CAPlugin.Toolkit.Abstractions.CaBusinessException>(() => plugin.Revoke(Guid.NewGuid().ToString(), "AB12", 0));
+        Assert.Equal("The CA plugin is disabled (Enabled=false). Enable it in the CA configuration.", thrown.Message);
         mockClient.Verify(c => c.SubmitRevokeCertificateAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 

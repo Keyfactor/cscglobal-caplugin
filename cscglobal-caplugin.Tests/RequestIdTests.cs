@@ -191,15 +191,18 @@ public class RequestIdTests
     [InlineData(TooShort)]
     [InlineData("")]
     [InlineData(null)]
-    public async Task Revoke_ShortId_FailsWithTheSameTextAndNoCallToTheCa(string? stored)
+    public async Task Revoke_ShortId_FailsWithTheArgumentExceptionAndNoCallToTheCa(string? stored)
     {
+        // Since stage M5 the ArgumentException reaches the Gateway as it was thrown: no plain Exception around
+        // it and no "Revoke Failed with message " before its text.
         var client = new Mock<ICscGlobalClient>();
 
-        var error = await Assert.ThrowsAsync<Exception>(() => MakePlugin(client).Revoke(stored!, "AB12", 0));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => MakePlugin(client).Revoke(stored!, "AB12", 0));
 
         Assert.Equal(
-            $"Revoke Failed with message CA request ID '{stored}' is missing or too short to contain a valid UUID (Parameter 'caRequestID')",
+            $"CA request ID '{stored}' is missing or too short to contain a valid UUID (Parameter 'caRequestID')",
             error.Message);
+        Assert.Equal("caRequestID", error.ParamName);
         client.VerifyNoOtherCalls();
     }
 
