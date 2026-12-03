@@ -8,8 +8,6 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.ExceptionServices;
-using System.Text;
-using System.Text.Json.Nodes;
 using Keyfactor.CAPlugin.Toolkit.Abstractions;
 using Keyfactor.CAPlugin.Toolkit.Config;
 using Keyfactor.CAPlugin.Toolkit.Http;
@@ -18,7 +16,6 @@ using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
 using Keyfactor.Logging;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 
 namespace Keyfactor.Extensions.CAPlugin.CSCGlobal.Client;
 
@@ -28,10 +25,10 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal.Client;
 /// </summary>
 /// <remarks>
 ///     <para>
-///         It holds two pipelines, because the toolkit sets retries per <see cref="HttpClient" /> and not per request.
 ///         The three GET calls use the toolkit's default retry. The registration, renewal and reissue POST and the
-///         revoke PUT are sent once: the toolkit would repeat any of them after a 429, and the PUT also after a 408,
-///         502, 503, 504 or a connection failure, and none of those proves the CA did not act on the request.
+///         revoke PUT are sent once (<see cref="ApiRequest.Retry" /> is false): the toolkit would repeat any of them
+///         after a 429, and the PUT also after a 408, 502, 503, 504 or a connection failure, and none of those proves
+///         the CA did not act on the request.
 ///     </para>
 ///     <para>
 ///         Failures keep the exception types the plugin has always seen: <see cref="HttpRequestException" /> for a
@@ -48,11 +45,12 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
     /// </summary>
     internal static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(100);
 
+    /// <summary>Stands for the empty <c>text/plain</c> body of the revoke PUT.</summary>
+    private static readonly object EmptyTextBody = new();
+
     private readonly ILogger Logger;
-    private readonly HttpClient _readHttp;
-    private readonly HttpClient _writeHttp;
-    private readonly JsonApiClient _reads;
-    private readonly JsonApiClient _writes;
+    private readonly HttpClient _http;
+    private readonly JsonApiClient _api;
 
     public CscGlobalClient(CscGlobalConfig config) : this(config, null)
     {
@@ -83,43 +81,29 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
             AuthenticationHeaderValue.Parse("Bearer " + config.BearerToken).ToString());
         var apiKey = new HeaderAuthenticator("apikey", config.ApiKey);
 
-        // JsonApiClient.Authenticator takes one authenticator and CSC needs two fixed headers on every request.
-        // OnUnauthorized is left unset: the credentials are fixed, so a 401 is an error, as it always was.
-        async Task<IReadOnlyDictionary<string, string>> AuthHeaders(CancellationToken ct)
+        var options = new HttpOptions
         {
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var header in await bearer.GetHeadersAsync(ct)) headers[header.Key] = header.Value;
-            foreach (var header in await apiKey.GetHeadersAsync(ct)) headers[header.Key] = header.Value;
-            return headers;
-        }
+            BaseAddress = baseUrl,
+            Timeout = CallTimeout,
+            // The plugin never sent a User-Agent.
+            UserAgent = null,
+            // The toolkit refuses plain http. With this switch it accepts it for a loopback address only;
+            // it has no switch for any other host.
+            AllowInsecureHttp = true
+        };
+        if (retryDelay != null) options.Retry.Delay = retryDelay;
+        options.AuthenticationHandlers.Add(() => new HeaderOrderHandler());
 
-        HttpClient Build(bool retry)
-        {
-            var options = new HttpOptions
-            {
-                BaseAddress = baseUrl,
-                Timeout = CallTimeout,
-                // The toolkit refuses plain http. With this switch it accepts it for a loopback address only;
-                // it has no switch for any other host.
-                AllowInsecureHttp = true
-            };
-            if (!retry) options.Retry.MaxAttempts = 1;
-            else if (retryDelay != null) options.Retry.Delay = retryDelay;
-            options.AuthenticationHandlers.Add(() => new WireFormatHandler());
-            return HttpClientBuilder.Build(options, Logger, handler);
-        }
-
-        _readHttp = Build(retry: true);
-        _writeHttp = Build(retry: false);
-        _reads = new JsonApiClient(_readHttp, Logger) { AuthHeaders = AuthHeaders };
-        _writes = new JsonApiClient(_writeHttp, Logger) { AuthHeaders = AuthHeaders };
+        _http = HttpClientBuilder.Build(options, Logger, handler);
+        // CSC needs two fixed headers on every request. The credentials are fixed, so a 401 is an error, as it
+        // always was.
+        _api = new JsonApiClient(_http, Logger) { Authenticator = new CompositeAuthenticator(bearer, apiKey) };
         Logger.LogDebug($"CscGlobalClient configured for base URL {configuredUrl}");
     }
 
     public void Dispose()
     {
-        _readHttp.Dispose();
-        _writeHttp.Dispose();
+        _http.Dispose();
     }
 
     public async Task<RegistrationResponse> SubmitRegistrationAsync(
@@ -128,7 +112,7 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
         Logger.MethodEntry(LogLevel.Debug);
         Logger.LogTrace("Registration request: {Request}",
             Describe(registerRequest?.CertificateType, registerRequest?.Term, registerRequest?.Csr, null));
-        var resp = await SendAsync(_writes, HttpMethod.Post, "/dbs/api/v2/tls/registration", registerRequest,
+        var resp = await SendAsync(retry: false, HttpMethod.Post, "/dbs/api/v2/tls/registration", registerRequest,
             "Registration", (status, body) =>
             {
                 Logger.LogError($"Registration request failed with status code {status} | Message: {body}");
@@ -158,7 +142,7 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
     {
         Logger.LogTrace("Renewal request: {Request}",
             Describe(renewalRequest?.CertificateType, renewalRequest?.Term, renewalRequest?.Csr, renewalRequest?.Uuid));
-        var resp = await SendAsync(_writes, HttpMethod.Post, "/dbs/api/v2/tls/renewal", renewalRequest,
+        var resp = await SendAsync(retry: false, HttpMethod.Post, "/dbs/api/v2/tls/renewal", renewalRequest,
             "Renewal", (status, body) =>
             {
                 Logger.LogError($"Renewal request failed with status code {status} | Message: {body}");
@@ -191,7 +175,7 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
     {
         Logger.LogTrace("Reissue request: {Request}",
             Describe(reissueRequest?.CertificateType, reissueRequest?.Term, reissueRequest?.Csr, reissueRequest?.Uuid));
-        var resp = await SendAsync(_writes, HttpMethod.Post, "/dbs/api/v2/tls/reissue", reissueRequest,
+        var resp = await SendAsync(retry: false, HttpMethod.Post, "/dbs/api/v2/tls/reissue", reissueRequest,
             "Reissue", (status, body) =>
             {
                 Logger.LogError($"Reissue request failed with status code {status} | Message: {body}");
@@ -220,7 +204,7 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
     {
         Logger.MethodEntry(LogLevel.Debug);
         Logger.LogTrace($"Getting certificate with ID {certificateId}");
-        var resp = await SendAsync(_reads, HttpMethod.Get, $"/dbs/api/v2/tls/certificate/{certificateId}", null,
+        var resp = await SendAsync(retry: true, HttpMethod.Get, $"/dbs/api/v2/tls/certificate/{certificateId}", null,
             "Get certificate", (status, body) =>
             {
                 Logger.LogError($"Failed to get certificate {certificateId}. Status code {status} | Message: {body}");
@@ -238,7 +222,7 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
     public async Task<List<GetCustomField>> SubmitGetCustomFields(CancellationToken cancellationToken = default)
     {
         Logger.MethodEntry(LogLevel.Debug);
-        var resp = await SendAsync(_reads, HttpMethod.Get, "/dbs/api/v2/admin/customfields", null,
+        var resp = await SendAsync(retry: true, HttpMethod.Get, "/dbs/api/v2/admin/customfields", null,
             "Get custom fields", (status, body) =>
             {
                 Logger.LogError($"Failed to get custom fields. Status code {status} | Message: {body}");
@@ -259,8 +243,8 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
     {
         Logger.MethodEntry(LogLevel.Debug);
         Logger.LogTrace($"Revoking certificate with UUID {uuId}");
-        // No body is given here; WireFormatHandler adds the empty one this request has always carried.
-        var resp = await SendAsync(_writes, HttpMethod.Put, $"/dbs/api/v2/tls/revoke/{uuId}", null,
+        // The empty text body this request has always carried.
+        var resp = await SendAsync(retry: false, HttpMethod.Put, $"/dbs/api/v2/tls/revoke/{uuId}", EmptyTextBody,
             "Revoke", (status, body) =>
             {
                 Logger.LogError($"Revoke request for UUID {uuId} failed with status code {status} | Message: {body}");
@@ -295,7 +279,7 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
             filterQuery += $";effectiveDate=ge={dateFilter}";
         }
         Logger.LogTrace($"Certificate list filter query: {filterQuery}");
-        var resp = await SendAsync(_reads, HttpMethod.Get, $"/dbs/api/v2/tls/certificate?{filterQuery}", null,
+        var resp = await SendAsync(retry: true, HttpMethod.Get, $"/dbs/api/v2/tls/certificate?{filterQuery}", null,
             "Certificate list", (status, body) =>
             {
                 Logger.LogError($"Certificate list request failed. Status Code {status} | Message: {body}");
@@ -317,16 +301,23 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
     ///     <see cref="HttpRequestException" />; when <paramref name="failure" /> returns null the message is the one
     ///     <see cref="HttpResponseMessage.EnsureSuccessStatusCode" /> gave.
     /// </summary>
-    private static async Task<ApiResponse> SendAsync(JsonApiClient api, HttpMethod method, string path, object? body,
+    private async Task<ApiResponse> SendAsync(bool retry, HttpMethod method, string path, object? body,
         string operation, Func<HttpStatusCode, string, string?> failure, CancellationToken cancellationToken,
         params int[] tolerate)
     {
         // The request models are written with Newtonsoft's default settings, as before, so a null property is
         // still sent as null. ApiJson.Serialize leaves nulls out and has no switch for it.
-        var json = body == null ? null : JsonNode.Parse(JsonConvert.SerializeObject(body));
+        var isEmptyText = ReferenceEquals(body, EmptyTextBody);
+        var call = new ApiRequest(method, path, operation)
+        {
+            Retry = retry,
+            Tolerate = tolerate,
+            RawBody = body == null ? null : isEmptyText ? string.Empty : JsonConvert.SerializeObject(body),
+            RawContentType = isEmptyText ? "text/plain" : "application/json"
+        };
         try
         {
-            return await api.SendAsync(method, path, json, operation, cancellationToken, tolerate);
+            return await _api.SendAsync(call, cancellationToken);
         }
         catch (CaApiException e) when (e.StatusCode is int code)
         {
@@ -405,34 +396,15 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
     }
 
     /// <summary>
-    ///     Keeps the requests as the CA has always received them where <see cref="JsonApiClient" /> has no setting.
+    ///     Keeps the order of the request headers as the CA has always received them: <c>Accept</c>, then
+    ///     <c>Authorization</c> and <c>apikey</c>. <see cref="JsonApiClient" /> adds the authenticator's headers before
+    ///     <c>Accept</c> and has no setting for the order.
     /// </summary>
-    /// <remarks>
-    ///     <list type="bullet">
-    ///         <item>
-    ///             The body: <see cref="JsonApiClient" /> writes its <see cref="JsonNode" /> with escapes
-    ///             (<c>+</c> as <c>+</c>, and <c>&amp;</c>, <c>&lt;</c>, <c>&gt;</c>, <c>'</c> and every
-    ///             character outside ASCII likewise). It is written again here as Newtonsoft writes it, which is the
-    ///             text the plugin sent before, now as UTF-8.
-    ///         </item>
-    ///         <item>
-    ///             The revoke PUT: it carried an empty <c>text/plain</c> body, and <see cref="JsonApiClient" />
-    ///             sends no content at all when it is given no body.
-    ///         </item>
-    ///         <item>
-    ///             <c>User-Agent</c>: the toolkit adds one and <see cref="HttpOptions.UserAgent" /> cannot be
-    ///             emptied. The plugin never sent one.
-    ///         </item>
-    ///     </list>
-    /// </remarks>
-    private sealed class WireFormatHandler : DelegatingHandler
+    private sealed class HeaderOrderHandler : DelegatingHandler
     {
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
-            request.Headers.Remove("User-Agent");
-
-            // Accept went first, then Authorization and apikey.
             foreach (var name in new[] { "Authorization", "apikey" })
             {
                 if (!request.Headers.TryGetValues(name, out var values)) continue;
@@ -441,28 +413,7 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
                 request.Headers.TryAddWithoutValidation(name, kept);
             }
 
-            if (request.Content != null)
-            {
-                var written = await request.Content.ReadAsStringAsync(cancellationToken);
-                request.Content.Dispose();
-                request.Content = new StringContent(AsNewtonsoftWrites(written), Encoding.UTF8, "application/json");
-            }
-            else if (request.Method == HttpMethod.Put)
-            {
-                request.Content = new StringContent("");
-            }
-
-            return await base.SendAsync(request, cancellationToken);
-        }
-
-        private static string AsNewtonsoftWrites(string json)
-        {
-            using var reader = new JsonTextReader(new StringReader(json))
-            {
-                DateParseHandling = DateParseHandling.None,
-                FloatParseHandling = FloatParseHandling.Decimal
-            };
-            return JToken.ReadFrom(reader).ToString(Formatting.None);
+            return base.SendAsync(request, cancellationToken);
         }
     }
 }
