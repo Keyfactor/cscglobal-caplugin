@@ -11,6 +11,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using Keyfactor.AnyGateway.Extensions;
+using Keyfactor.CAPlugin.Toolkit.Logging;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
@@ -133,7 +134,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
     {
         Logger.LogTrace($"Full Sync? {fullSync.ToString()}");
         Logger.MethodEntry();
-        using var flow = new FlowLogger(Logger, "Synchronize");
+        using var flow = FlowLogger.Begin(Logger, "Synchronize");
 
         if (!Enabled)
         {
@@ -167,14 +168,14 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         catch (OperationCanceledException)
         {
             Logger.LogWarning("Csc Global Synchronize Task was cancelled");
-            flow.Fail("Synchronize", "Task was cancelled");
+            flow.FailStep("Synchronize", "Task was cancelled");
             blockingBuffer.CompleteAdding();
             throw;
         }
         catch (Exception e)
         {
             Logger.LogError(e, $"Csc Global Synchronize Task failed! {LogHandler.FlattenException(e)}");
-            flow.Fail("Synchronize", e.Message);
+            flow.FailStep("Synchronize", e.Message);
             Logger.MethodExit();
             blockingBuffer.CompleteAdding();
             throw;
@@ -184,7 +185,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
     }
 
     private async Task SyncCertificates(BlockingCollection<AnyCAPluginCertificate> blockingBuffer,
-        CancellationToken cancelToken, string? dateFilter, FlowLogger flow)
+        CancellationToken cancelToken, string? dateFilter, Flow flow)
     {
         var certs = await flow.StepAsync("SubmitCertificateListRequest",
             () => CscGlobalClient.SubmitCertificateListRequestAsync(dateFilter));
@@ -260,7 +261,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
     public async Task<int> Revoke(string caRequestID, string hexSerialNumber, uint revocationReason)
     {
         Logger.MethodEntry(LogLevel.Debug);
-        using var flow = new FlowLogger(Logger, "Revoke");
+        using var flow = FlowLogger.Begin(Logger, "Revoke");
 
         if (!Enabled)
         {
@@ -287,7 +288,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
             {
                 if (!string.IsNullOrEmpty(revokeResponse?.RegistrationError?.Description))
                 {
-                    flow.Fail("SubmitRevokeCertificate", revokeResponse?.RegistrationError?.Description ?? "Unknown error");
+                    flow.FailStep("SubmitRevokeCertificate", revokeResponse?.RegistrationError?.Description ?? "Unknown error");
                     throw new HttpRequestException(
                         $"Revoke Failed with message {revokeResponse?.RegistrationError?.Description}");
                 }
@@ -317,16 +318,16 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
 
         Logger.MethodEntry(LogLevel.Debug);
         Logger.LogInformation($"Starting Enroll for product {productInfo.ProductID}, enrollment type {enrollmentType}");
-        using var flow = new FlowLogger(Logger, "Enroll");
+        using var flow = FlowLogger.Begin(Logger, "Enroll");
 
         if (!Enabled)
         {
             Logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Rejecting Enroll.");
-            flow.Fail("Enroll", "CA is Disabled");
+            flow.FailStep("Enroll", "CA is Disabled");
             return new EnrollmentResult
             {
                 Status = (int)EndEntityStatus.FAILED,
-                StatusMessage = $"{flow.GetSummary()}\n\nThe CSC Global CA is in the Disabled state. Enable it to perform enrollments."
+                StatusMessage = $"{flow.DetailedSummary()}\n\nThe CSC Global CA is in the Disabled state. Enable it to perform enrollments."
             };
         }
 
@@ -364,12 +365,12 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     else
                     {
                         Logger.LogWarning("Cannot renew an expired cert via new enrollment; a new enrollment must be performed instead");
-                        flow.Fail("New Enrollment", "Attempted to renew an expired cert via new enrollment");
+                        flow.FailStep("New Enrollment", "Attempted to renew an expired cert via new enrollment");
                         flow.EndBranch();
                         return new EnrollmentResult
                         {
                             Status = (int)EndEntityStatus.FAILED,
-                            StatusMessage = $"{flow.GetSummary()}\n\nYou cannot renew an expired cert please perform an new enrollment."
+                            StatusMessage = $"{flow.DetailedSummary()}\n\nYou cannot renew an expired cert please perform an new enrollment."
                         };
                     }
 
@@ -384,12 +385,12 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     if (string.IsNullOrEmpty(priorSn))
                     {
                         Logger.LogWarning($"Renew/Reissue requested for product {productInfo.ProductID} but no prior certificate serial number was supplied");
-                        flow.Fail("Renew Or Reissue", "Missing prior certificate serial number");
+                        flow.FailStep("Renew Or Reissue", "Missing prior certificate serial number");
                         flow.EndBranch();
                         return new EnrollmentResult
                         {
                             Status = (int)EndEntityStatus.FAILED,
-                            StatusMessage = $"{flow.GetSummary()}\n\nCannot renew or reissue: no prior certificate serial number was supplied."
+                            StatusMessage = $"{flow.DetailedSummary()}\n\nCannot renew or reissue: no prior certificate serial number was supplied."
                         };
                     }
 
@@ -397,12 +398,12 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     if (string.IsNullOrEmpty(order_id))
                     {
                         Logger.LogWarning($"Could not find a Keyfactor request ID for prior certificate serial number {priorSn}");
-                        flow.Fail("Renew Or Reissue", $"No request ID found for prior certificate serial number {priorSn}");
+                        flow.FailStep("Renew Or Reissue", $"No request ID found for prior certificate serial number {priorSn}");
                         flow.EndBranch();
                         return new EnrollmentResult
                         {
                             Status = (int)EndEntityStatus.FAILED,
-                            StatusMessage = $"{flow.GetSummary()}\n\nCannot renew or reissue: no prior request found for serial number {priorSn}."
+                            StatusMessage = $"{flow.DetailedSummary()}\n\nCannot renew or reissue: no prior request found for serial number {priorSn}."
                         };
                     }
 
@@ -437,7 +438,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     }
                     catch (Exception ex)
                     {
-                        flow.Fail("FetchLiveCertForDecision", $"falling back to cert expiry: {ex.Message}");
+                        flow.FailStep("FetchLiveCertForDecision", $"falling back to cert expiry: {ex.Message}");
                         Logger.LogWarning(ex, "RenewOrReissue: failed to fetch live cert for order decision, falling back to cert expiry.");
                         var fallbackExpirationDate = _certificateDataReader.GetExpirationDateByRequestId(order_id)
                             ?? (await GetSingleRecord(order_id))?.RevocationDate;
@@ -471,13 +472,13 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                         }
 
                         Logger.LogWarning($"One click renew is not available for product {productInfo.ProductID}; missing required enrollment parameters");
-                        flow.Fail("Renewal", "One click renew is not available; missing Applicant Last Name");
+                        flow.FailStep("Renewal", "One click renew is not available; missing Applicant Last Name");
                         flow.EndBranch();
                         return new EnrollmentResult
                         {
                             Status = (int)EndEntityStatus.FAILED,
                             StatusMessage =
-                                $"{flow.GetSummary()}\n\nOne click Renew Is Not Available for this Certificate Type.  Use the configure button instead."
+                                $"{flow.DetailedSummary()}\n\nOne click Renew Is Not Available for this Certificate Type.  Use the configure button instead."
                         };
                     }
 
@@ -489,12 +490,12 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                         if (string.IsNullOrEmpty(requestid) || requestid.Length < 36)
                         {
                             Logger.LogWarning($"Could not find a valid Keyfactor request ID for prior certificate serial number for product {productInfo.ProductID}");
-                            flow.Fail("Reissue", "No valid request ID found for prior certificate serial number");
+                            flow.FailStep("Reissue", "No valid request ID found for prior certificate serial number");
                             flow.EndBranch();
                             return new EnrollmentResult
                             {
                                 Status = (int)EndEntityStatus.FAILED,
-                                StatusMessage = $"{flow.GetSummary()}\n\nCannot reissue: no prior request found for the supplied certificate serial number."
+                                StatusMessage = $"{flow.DetailedSummary()}\n\nCannot reissue: no prior request found for the supplied certificate serial number."
                             };
                         }
 
@@ -514,13 +515,13 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     }
 
                     Logger.LogWarning($"One click reissue is not available for product {productInfo.ProductID}; missing required enrollment parameters");
-                    flow.Fail("Reissue", "One click reissue is not available; missing Applicant Last Name");
+                    flow.FailStep("Reissue", "One click reissue is not available; missing Applicant Last Name");
                     flow.EndBranch();
                     return new EnrollmentResult
                     {
                         Status = (int)EndEntityStatus.FAILED,
                         StatusMessage =
-                            $"{flow.GetSummary()}\n\nOne click Reissue Is Not Available for this Certificate Type.  Use the configure button instead."
+                            $"{flow.DetailedSummary()}\n\nOne click Reissue Is Not Available for this Certificate Type.  Use the configure button instead."
                     };
             }
 
@@ -534,12 +535,12 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
             // user-facing StatusMessage to just the exception's message - the flow summary
             // already shows which step failed, so the stack trace would only add noise.
             Logger.LogError(e, $"Enroll failed for product {productInfo.ProductID}: {LogHandler.FlattenException(e)}");
-            flow.Fail("Enroll", e.Message);
+            flow.FailStep("Enroll", e.Message);
             Logger.MethodExit(LogLevel.Debug);
             return new EnrollmentResult
             {
                 Status = (int)EndEntityStatus.FAILED,
-                StatusMessage = $"{flow.GetSummary()}\n\nEnrollment failed: {e.Message}"
+                StatusMessage = $"{flow.DetailedSummary()}\n\nEnrollment failed: {e.Message}"
             };
         }
     }
@@ -561,18 +562,18 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
     // EnrollmentContext is, rendered as a bulleted list - so attach one bullet per flow step
     // there instead (rather than one embedded-newline blob, which the list doesn't render as
     // separate lines), alongside whatever DCV instructions came back.
-    private static void AttachFlowSummary(EnrollmentResult result, FlowLogger flow)
+    private static void AttachFlowSummary(EnrollmentResult result, Flow flow)
     {
         if (result == null) return;
 
         if (result.Status == (int)EndEntityStatus.FAILED)
         {
-            result.StatusMessage = $"{flow.GetSummary()}\n\n{result.StatusMessage}";
+            result.StatusMessage = $"{flow.DetailedSummary()}\n\n{result.StatusMessage}";
             return;
         }
 
         result.EnrollmentContext ??= new Dictionary<string, string>();
-        foreach (var entry in flow.GetSummaryEntries())
+        foreach (var entry in flow.SummaryEntries())
             result.EnrollmentContext[entry.Key] = entry.Value;
     }
 
