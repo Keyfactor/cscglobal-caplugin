@@ -5,11 +5,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions
 // and limitations under the License.
 
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Keyfactor.AnyGateway.Extensions;
 using Keyfactor.CAPlugin.Toolkit.Abstractions;
+using Keyfactor.CAPlugin.Toolkit.Config;
+using Keyfactor.CAPlugin.Toolkit.Core;
 using Keyfactor.CAPlugin.Toolkit.Gateway;
 using Keyfactor.CAPlugin.Toolkit.Http;
 using Keyfactor.CAPlugin.Toolkit.Logging;
@@ -21,21 +22,28 @@ using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
 using Keyfactor.Logging;
 using Keyfactor.PKI.Enums.EJBCA;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
 /// <summary>
 ///     The CSC Global plugin on the toolkit's <see cref="CAPluginBase{TConfig}" />. Stage M5 moves it one operation
-///     at a time: connection validation, ping, get single record, revoke and synchronize run in the base class and
-///     reach the hooks <see cref="ValidateAsync" />, <see cref="PingAsync" />, <see cref="GetRecordAsync" />,
-///     <see cref="RevokeAsync" /> and <see cref="ListCertificatesAsync" />. Every other operation is still the
-///     plugin's own method, marked "moved in a later M5 run".
+///     at a time: connection validation, ping, get single record, revoke, synchronize and new enrollment run in the
+///     base class and reach the hooks <see cref="ValidateAsync" />, <see cref="PingAsync" />,
+///     <see cref="GetRecordAsync" />, <see cref="RevokeAsync" />, <see cref="ListCertificatesAsync" /> and
+///     <see cref="EnrollNewAsync" />. Every other operation is still the plugin's own code, marked "moved in a later
+///     M5 run".
 /// </summary>
 /// <remarks>
-///     The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
-///     Naming the interface again here makes the Gateway call the plugin's own method for an operation not yet
-///     moved, in place of the base class's.
+///     <para>
+///         The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
+///         Naming the interface again here makes the Gateway call the plugin's own method for an operation not yet
+///         moved, in place of the base class's.
+///     </para>
+///     <para>
+///         <c>Enroll</c> is one Gateway method for new enrollment, renewal and reissue, so it is the base class's
+///         for all three. Renewal, reissue and the decision between them are not moved yet: the base class's hooks
+///         for them hand the request to the plugin's own code (<see cref="RenewOrReissueAsItWasAsync" />).
+///     </para>
 /// </remarks>
 public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
 {
@@ -45,9 +53,15 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     private ICscGlobalClient? _client;
     private CscGlobalConfig _connection = new();
 
-    // moved in a later M5 run: enroll still reads the Gateway's certificate reader from here. The base class keeps
-    // it too, as CertificateData, for the hooks.
-    private ICertificateDataReader _certificateDataReader;
+    // The names of the settings the Gateway supplied at the last Initialize, and those of them whose value the
+    // binder refused. SyncFilterDays changes only for a name in the first set and not in the second (defect D34).
+    private IReadOnlySet<string> _suppliedSettings = new HashSet<string>(StringComparer.Ordinal);
+    private IReadOnlyList<string> _refusedSettings = Array.Empty<string>();
+
+    // moved in a later M5 run: the Gateway's certificate reader, as renewal and reissue read it. The base class
+    // keeps the reader Initialize was given, which is never null, and refuses an enrollment before Initialize.
+    private ICertificateDataReader GatewayCertificates =>
+        CertificateData ?? throw new InvalidOperationException("The plugin has not been initialized.");
 
     public CSCGlobalCAPlugin()
     {
@@ -110,47 +124,82 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     protected override bool LenientSettings => true;
 
     /// <summary>
-    ///     The base class binds the settings for the operations it runs, keeps the Gateway's certificate reader and
-    ///     logs the configuration. What is left here is what it does not do and the plugin always has.
+    ///     A setting binds only under its name in exact case, as the plugin has always looked settings up: an entry
+    ///     saved as <c>enabled</c> or <c>cscglobalurl</c> is ignored like any unknown name.
+    /// </summary>
+    protected override bool CaseSensitiveSettings => true;
+
+    /// <summary>
+    ///     The base class binds the settings, keeps the Gateway's certificate reader (<c>CertificateData</c>), logs
+    ///     the configuration and calls <see cref="OnBound" /> and <see cref="OnConfigured" />, where the plugin takes
+    ///     the settings over. What is left here is what the base class has no place for.
     /// </summary>
     /// <remarks>
-    ///     The base class's Initialize cannot be overridden and calls no hook, accepts a null argument, matches setting
-    ///     names without regard to case and does not say which values it refused. So the null checks stay, and the
-    ///     settings are bound a second time, in exact case, for the operations not yet moved and for
-    ///     <see cref="SyncFilterDays" />. The second binding logs nothing: the base class has reported the values.
+    ///     <para>
+    ///         The base class's Initialize cannot be overridden and accepts a null argument; the plugin has always
+    ///         refused one, so the two checks stay.
+    ///     </para>
+    ///     <para>
+    ///         The binder says which values it refused but not which names were supplied, and
+    ///         <see cref="SyncFilterDays" /> keeps its earlier value when its name is absent (defect D34). The names
+    ///         are therefore noted here, before the base class binds.
+    ///     </para>
+    ///     <para>
+    ///         The base class keeps a configuration it could not bind and reports it from each operation; the plugin
+    ///         has always thrown it from Initialize. No input is known to cause one with the lenient binder.
+    ///     </para>
     /// </remarks>
     public new void Initialize(IAnyCAPluginConfigProvider configProvider, ICertificateDataReader certificateDataReader)
     {
         if (configProvider == null) throw new ArgumentNullException(nameof(configProvider));
         if (certificateDataReader == null) throw new ArgumentNullException(nameof(certificateDataReader));
 
+        _suppliedSettings = (configProvider.CAConnectionData?.Keys ?? Enumerable.Empty<string>())
+            .ToHashSet(StringComparer.Ordinal);
+
         base.Initialize(configProvider, certificateDataReader);
 
-        // moved in a later M5 run: the reader and the settings as the operations not yet moved read them.
-        _certificateDataReader = certificateDataReader;
-        var bound = CscGlobalConfig.Bind(configProvider.CAConnectionData, NullLogger.Instance);
+        RequireConfig();
+    }
 
+    /// <summary>What the binder refused, kept for <see cref="OnConfigured" />.</summary>
+    protected override void OnBound(BindResult<CscGlobalConfig> result)
+    {
+        _refusedSettings = result.Refused;
+    }
+
+    /// <summary>
+    ///     Takes over the settings the base class bound: the connection the one client is built from,
+    ///     <see cref="Enabled" />, <see cref="SyncFilterDays" /> and <see cref="RenewalWindowDays" />.
+    /// </summary>
+    /// <remarks>
+    ///     The client is not built here but on first use: a URL the client cannot use has always failed the operation
+    ///     that first needs the CA, and an exception thrown here would become a configuration error reported by
+    ///     every operation.
+    /// </remarks>
+    protected override void OnConfigured(CscGlobalConfig config)
+    {
         lock (_clientLock)
         {
             // A client is kept for as long as the settings it was built from are unchanged.
-            var unchanged = bound.Config.CscGlobalUrl == _connection.CscGlobalUrl &&
-                            bound.Config.ApiKey == _connection.ApiKey &&
-                            bound.Config.BearerToken == _connection.BearerToken;
-            _connection = bound.Config;
+            var unchanged = config.CscGlobalUrl == _connection.CscGlobalUrl &&
+                            config.ApiKey == _connection.ApiKey &&
+                            config.BearerToken == _connection.BearerToken;
+            _connection = config;
             if (!unchanged) ReleaseClient();
         }
 
-        Enabled = bound.Config.Enabled;
+        Enabled = config.Enabled;
         Logger.LogInformation("CA is {State}.", Enabled ? "Enabled" : "Disabled");
 
         // As before, a missing or refused value leaves SyncFilterDays as it was; Synchronize then looks back 5 days.
-        if (bound.Supplied.Contains(Constants.SyncFilterDays))
+        if (_suppliedSettings.Contains(Constants.SyncFilterDays) && !_refusedSettings.Contains(Constants.SyncFilterDays))
         {
-            SyncFilterDays = bound.Config.SyncFilterDays;
+            SyncFilterDays = config.SyncFilterDays;
             Logger.LogDebug($"SyncFilterDays configured to {SyncFilterDays} days");
         }
 
-        RenewalWindowDays = bound.Config.RenewalWindowDays;
+        RenewalWindowDays = config.RenewalWindowDays;
         Logger.LogDebug("RenewalWindowDays configured to {Days} days", RenewalWindowDays);
 
         Logger.LogInformation("CSCGlobalCAPlugin initialized successfully");
@@ -160,10 +209,10 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     ///     Get single record: the base class's <c>GetSingleRecord</c> calls this hook.
     /// </summary>
     /// <remarks>
-    ///     The CA is asked through the plugin's one client, which is built from the settings as <see cref="Initialize" />
-    ///     bound them in exact case, and not from <paramref name="config" />, which the base class bound without
-    ///     regard to the case of a setting's name. That keeps the address and credentials this operation uses the
-    ///     same as before and the same as the operations not yet moved, and keeps one client per configuration.
+    ///     The CA is asked through the plugin's one client, which is built from the settings the base class bound at
+    ///     <see cref="Initialize" /> (see <see cref="OnConfigured" />). They are the settings in
+    ///     <paramref name="config" />; going through the one client keeps one client per configuration, also for the
+    ///     operations not yet moved.
     /// </remarks>
     protected override async Task<CaCertificateRecord?> GetRecordAsync(CscGlobalConfig config, string id,
         CancellationToken ct)
@@ -238,9 +287,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     ///         last run, and with it <see cref="SyncContext.Since" />, is not used, as it never was.
     ///     </para>
     ///     <para>
-    ///         As in <see cref="GetRecordAsync" />, the CA is asked through the plugin's one client, built from the
-    ///         settings as <see cref="Initialize" /> bound them in exact case, and not from
-    ///         <paramref name="config" />.
+    ///         As in <see cref="GetRecordAsync" />, the CA is asked through the plugin's one client.
     ///     </para>
     ///     <para>
     ///         The list request is given <paramref name="ct" />, which is the Gateway's own token, as before. The
@@ -342,8 +389,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     ///     <paramref name="hexSerial" /> and <paramref name="reason" /> are not sent, as they never were.
     /// </summary>
     /// <remarks>
-    ///     As in <see cref="GetRecordAsync" />, the CA is asked through the plugin's one client, built from the
-    ///     settings as <see cref="Initialize" /> bound them in exact case, and not from <paramref name="config" />.
+    ///     As in <see cref="GetRecordAsync" />, the CA is asked through the plugin's one client.
     /// </remarks>
     protected override async Task RevokeAsync(CscGlobalConfig config, string id, string hexSerial, int reason,
         CancellationToken ct)
@@ -371,30 +417,179 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
             : "Revoke Failed: CSC Global refused the revocation without a description");
     }
 
-    // moved in a later M5 run
-    public new async Task<EnrollmentResult> Enroll(string csr, string subject, Dictionary<string, string[]> san,
-        EnrollmentProductInfo productInfo, RequestFormat requestFormat, EnrollmentType enrollmentType)
-    {
-        if (productInfo == null) throw new ArgumentNullException(nameof(productInfo));
+    /// <summary>
+    ///     The plugin has never looked at the key of a request: the CA decides which keys it signs. Without this the
+    ///     base class refuses every key outside its standard list (RSA from 2048 bits, the NIST curves) before the
+    ///     hook runs. A policy without a rule accepts any key.
+    /// </summary>
+    protected override KeyPolicy KeyPolicy { get; } = new();
 
+    /// <summary>
+    ///     The status message of an enrollment already carries the plugin's own step summary, or is the CA's own
+    ///     text. The base class is told not to append its one-line summary, so the message reaches the requester as
+    ///     the plugin has always written it (decided 2026-12-03).
+    /// </summary>
+    protected override bool AppendEnrollSummary => false;
+
+    /// <summary>
+    ///     New enrollment: the base class's <c>Enroll</c> calls this hook for <see cref="EnrollmentType.New" />, after
+    ///     it has checked that the CA is enabled, that the product id is one the plugin offers, that the CSR can be
+    ///     read and is signed, and that the subject is a distinguished name. Two calls to the CA, as before:
+    ///     <c>GET /admin/customfields</c>, then <c>POST /tls/registration</c>, sent once. A failure is thrown and the
+    ///     base class reports it.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         As in <see cref="GetRecordAsync" />, the CA is asked through the plugin's one client.
+    ///     </para>
+    ///     <para>
+    ///         The step summary shown to the requester (in the status message of a refusal, in the enrollment
+    ///         context of an accepted order) has always been headed <c>Flow: Enroll</c> and has listed the plugin's
+    ///         own steps. The base class's flow is named <c>enroll</c> and lists its own steps first, and neither can
+    ///         be changed, so the summary is still built from a flow of the plugin's own. Each call to the CA is also
+    ///         named in the base class's flow, so that its report of a failure says which call failed.
+    ///     </para>
+    /// </remarks>
+    protected override async Task<EnrollOutcome> EnrollNewAsync(EnrollContext<CscGlobalConfig> ctx,
+        CancellationToken ct)
+    {
+        RefuseARequestWithoutProductInformation(ctx);
+
+        var productInfo = ProductInfoFrom(ctx);
+        using var flow = FlowLogger.Begin(Logger, "Enroll");
+
+        if (ctx.ProductParameters.TryGetValue("PriorCertSN", out var priorSn))
+            Logger.LogDebug($"Prior cert sn: {priorSn ?? ""}");
+
+        ctx.Flow.Step("SubmitGetCustomFields");
+        var customFields = await flow.StepAsync("SubmitGetCustomFields", () => CscGlobalClient.SubmitGetCustomFields(ct));
+
+        flow.Branch("New Enrollment");
+        //If they renewed an expired cert it gets here and this will not be supported
+        if (ctx.ProductParameters.ContainsKey("PriorCertSN"))
+        {
+            Logger.LogWarning("Cannot renew an expired cert via new enrollment; a new enrollment must be performed instead");
+            flow.FailStep("New Enrollment", "Attempted to renew an expired cert via new enrollment");
+            flow.EndBranch();
+            return EnrollOutcome.Failed(
+                $"{flow.DetailedSummary()}\n\nYou cannot renew an expired cert please perform an new enrollment.");
+        }
+
+        // The CSR goes to RequestManager as the Gateway sent it, as it always did (baseline 6.6, D25).
+        var enrollmentRequest = _requestManager.GetRegistrationRequest(productInfo, ctx.CsrText, SanFrom(ctx), customFields);
+        ctx.Flow.Step("SubmitRegistration");
+        var enrollmentResponse = await flow.StepAsync("SubmitRegistration",
+            () => CscGlobalClient.SubmitRegistrationAsync(enrollmentRequest, ct));
+        Logger.LogTrace("Enrollment Response: {Summary}", DescribeResponse(enrollmentResponse));
+        flow.EndBranch();
+
+        var newResult = _requestManager.GetEnrollmentResult(enrollmentResponse);
+        AttachFlowSummary(newResult, flow);
+        return OutcomeFrom(newResult);
+    }
+
+    /// <summary>
+    ///     Refuses, before any call to the CA, a request the Gateway sent without product information (decided
+    ///     2026-12-03, baseline Q51). The plugin used to throw <see cref="ArgumentNullException" /> for it; the base
+    ///     class lets no exception out of an enrollment, so the Gateway is handed a FAILED result with this text.
+    /// </summary>
+    /// <remarks>
+    ///     The base class does not tell the hook that the product information was null. What the hook is handed
+    ///     for it is a null product id and no parameters, and that is all it can test. A request whose product
+    ///     information is present but has a null product id and no parameters looks the same and is refused too.
+    ///     An empty product id, or a null one with parameters, is not refused here.
+    /// </remarks>
+    private static void RefuseARequestWithoutProductInformation(EnrollContext<CscGlobalConfig> ctx)
+    {
+        if (ctx.ProductId == null && ctx.ProductParameters.Count == 0)
+            throw new CaBusinessException(
+                "The enrollment request carries no product information (no product id and no parameters). Nothing was sent to the CA.");
+    }
+
+    /// <summary>
+    ///     What <see cref="RequestManager" /> answers, as the base class takes it. FAILED (11) and EXTERNALVALIDATION
+    ///     (90) are the numbers the base class gives the Gateway for a failed and a pending outcome, so
+    ///     <see cref="EnrollOutcome.GatewayStatusCode" /> is not needed. No certificate: the CA never returns one
+    ///     from an order, it arrives through synchronization.
+    /// </summary>
+    private static EnrollOutcome OutcomeFrom(EnrollmentResult result)
+    {
+        var outcome = result.Status == (int)EndEntityStatus.FAILED
+            ? EnrollOutcome.Failed(result.StatusMessage, result.CARequestID)
+            : EnrollOutcome.Pending(result.CARequestID, result.StatusMessage);
+        return result.EnrollmentContext == null ? outcome : outcome.WithContext(result.EnrollmentContext);
+    }
+
+    // The product id and the template parameters as the Gateway sent them, in the form RequestManager reads.
+    private static EnrollmentProductInfo ProductInfoFrom(EnrollContext<CscGlobalConfig> ctx) => new()
+    {
+        ProductID = ctx.ProductId,
+        ProductParameters = ctx.ProductParameters as Dictionary<string, string> ??
+                            new Dictionary<string, string>(ctx.ProductParameters)
+    };
+
+    // The SAN entries as the Gateway sent them; RequestManager reads the key "dnsname" in that exact spelling.
+    private static Dictionary<string, string[]> SanFrom(EnrollContext<CscGlobalConfig> ctx) =>
+        ctx.San as Dictionary<string, string[]> ?? new Dictionary<string, string[]>(ctx.San);
+
+    /// <summary>
+    ///     moved in a later M5 run. The decision between a renewal and a reissue is still made where it always was,
+    ///     inside <see cref="RenewOrReissueAsItWasAsync" />, after the custom fields call. The base class wants an
+    ///     answer before it calls a hook; the answer given here is only a label, and both hooks run the same code.
+    /// </summary>
+    protected override Task<EnrollmentKind> ResolveRenewOrReissueAsync(CscGlobalConfig config, string? productId,
+        IReadOnlyDictionary<string, string> productParameters, CancellationToken ct)
+    {
+        return Task.FromResult(EnrollmentKind.Reissue);
+    }
+
+    // moved in a later M5 run
+    protected override Task<EnrollOutcome> RenewAsync(EnrollContext<CscGlobalConfig> ctx, CancellationToken ct) =>
+        RenewOrReissueAsItWasAsync(ctx);
+
+    // moved in a later M5 run
+    protected override Task<EnrollOutcome> ReissueAsync(EnrollContext<CscGlobalConfig> ctx, CancellationToken ct) =>
+        RenewOrReissueAsItWasAsync(ctx);
+
+    /// <summary>
+    ///     moved in a later M5 run. Hands the request to the plugin's own renew-or-reissue code, unchanged, under the
+    ///     enrollment type the Gateway sent, and turns its answer into the base class's.
+    /// </summary>
+    /// <remarks>
+    ///     The hooks are also called for the Gateway's explicit Renew and Reissue, which the plugin has never
+    ///     handled. <see cref="EnrollContext{TConfig}.RequestedKind" /> tells the two cases apart: it is what the
+    ///     Gateway sent, before <see cref="ResolveRenewOrReissueAsync" /> put its label on the request.
+    /// </remarks>
+    private async Task<EnrollOutcome> RenewOrReissueAsItWasAsync(EnrollContext<CscGlobalConfig> ctx)
+    {
+        var enrollmentType = ctx.RequestedKind switch
+        {
+            EnrollmentKind.RenewOrReissue => EnrollmentType.RenewOrReissue,
+            EnrollmentKind.Renew => EnrollmentType.Renew,
+            _ => EnrollmentType.Reissue
+        };
+
+        var productInfo = ProductInfoFrom(ctx);
+        var result = await EnrollRenewOrReissue(ctx.CsrText, SanFrom(ctx), productInfo, enrollmentType);
+
+        // The Gateway was handed null for an explicit Renew or Reissue (baseline D15). A hook cannot answer null:
+        // the base class fails on it with a NullReferenceException.
+        return result == null
+            ? EnrollOutcome.Failed($"Unhandled enrollment type {enrollmentType} for product {productInfo.ProductID}")
+            : OutcomeFrom(result);
+    }
+
+    // moved in a later M5 run: what Enroll did for every enrollment type but New, as it was. The base class has
+    // refused a disabled CA before this runs, so the plugin's own check of Enabled is gone from it.
+    private async Task<EnrollmentResult?> EnrollRenewOrReissue(string csr, Dictionary<string, string[]> san,
+        EnrollmentProductInfo productInfo, EnrollmentType enrollmentType)
+    {
         Logger.MethodEntry(LogLevel.Debug);
         Logger.LogInformation($"Starting Enroll for product {productInfo.ProductID}, enrollment type {enrollmentType}");
         using var flow = FlowLogger.Begin(Logger, "Enroll");
 
-        if (!Enabled)
-        {
-            Logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Rejecting Enroll.");
-            flow.FailStep("Enroll", "CA is Disabled");
-            return new EnrollmentResult
-            {
-                Status = (int)EndEntityStatus.FAILED,
-                StatusMessage = $"{flow.DetailedSummary()}\n\nThe CSC Global CA is in the Disabled state. Enable it to perform enrollments."
-            };
-        }
-
         try
         {
-            RegistrationRequest enrollmentRequest;
             var priorSn = "";
             ReissueRequest reissueRequest;
             RenewalRequest renewRequest;
@@ -411,36 +606,6 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
 
             switch (enrollmentType)
             {
-                case EnrollmentType.New:
-                    flow.Branch("New Enrollment");
-                    //If they renewed an expired cert it gets here and this will not be supported
-                    IRegistrationResponse enrollmentResponse;
-                    if (!productParameters.ContainsKey("PriorCertSN"))
-                    {
-                        enrollmentRequest = _requestManager.GetRegistrationRequest(productInfo, csr, san, customFields);
-                        enrollmentResponse = await flow.StepAsync("SubmitRegistration",
-                            () => CscGlobalClient.SubmitRegistrationAsync(enrollmentRequest, CancellationToken.None));
-                        Logger.LogTrace("Enrollment Response: {Summary}",
-                            DescribeResponse(enrollmentResponse));
-                    }
-                    else
-                    {
-                        Logger.LogWarning("Cannot renew an expired cert via new enrollment; a new enrollment must be performed instead");
-                        flow.FailStep("New Enrollment", "Attempted to renew an expired cert via new enrollment");
-                        flow.EndBranch();
-                        return new EnrollmentResult
-                        {
-                            Status = (int)EndEntityStatus.FAILED,
-                            StatusMessage = $"{flow.DetailedSummary()}\n\nYou cannot renew an expired cert please perform an new enrollment."
-                        };
-                    }
-
-                    flow.EndBranch();
-                    var newResult = _requestManager.GetEnrollmentResult(enrollmentResponse);
-                    AttachFlowSummary(newResult, flow);
-                    LogEnrollmentOutcome(newResult, "New Enrollment");
-                    Logger.MethodExit(LogLevel.Debug);
-                    return newResult;
                 case EnrollmentType.RenewOrReissue:
                     flow.Branch("Renew Or Reissue");
                     if (string.IsNullOrEmpty(priorSn))
@@ -455,7 +620,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
                         };
                     }
 
-                    var order_id = await _certificateDataReader.GetRequestIDBySerialNumber(priorSn);
+                    var order_id = await GatewayCertificates.GetRequestIDBySerialNumber(priorSn);
                     if (string.IsNullOrEmpty(order_id))
                     {
                         Logger.LogWarning($"Could not find a Keyfactor request ID for prior certificate serial number {priorSn}");
@@ -490,7 +655,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
                         else
                         {
                             flow.Skip("FetchLiveCertForDecision", "orderDate unavailable, falling back to cert expiry");
-                            var fallbackExpirationDate = _certificateDataReader.GetExpirationDateByRequestId(order_id)
+                            var fallbackExpirationDate = GatewayCertificates.GetExpirationDateByRequestId(order_id)
                                 ?? await FallbackRevocationDateAsync(order_id);
                             renewal = fallbackExpirationDate < DateTime.Now;
                             flow.Step("DetermineRenewOrReissue",
@@ -501,7 +666,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
                     {
                         flow.FailStep("FetchLiveCertForDecision", $"falling back to cert expiry: {ex.Message}");
                         Logger.LogWarning(ex, "RenewOrReissue: failed to fetch live cert for order decision, falling back to cert expiry.");
-                        var fallbackExpirationDate = _certificateDataReader.GetExpirationDateByRequestId(order_id)
+                        var fallbackExpirationDate = GatewayCertificates.GetExpirationDateByRequestId(order_id)
                             ?? await FallbackRevocationDateAsync(order_id);
                         renewal = fallbackExpirationDate < DateTime.Now;
                         flow.Step("DetermineRenewOrReissue",
@@ -518,7 +683,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
                             //uUId = priorCert.CARequestID.Substring(0, 36); //uUId is a GUID
                             // The stored id goes to the CA as it is, not read down to its UUID as for a reissue
                             // or a revoke (defect D17, kept).
-                            uUId = await _certificateDataReader.GetRequestIDBySerialNumber(
+                            uUId = await GatewayCertificates.GetRequestIDBySerialNumber(
                                 productParameters.GetValueOrDefault("PriorCertSN", ""));
                             Logger.LogTrace($"Renew uUId: {uUId}");
                             renewRequest = _requestManager.GetRenewalRequest(productInfo, uUId, csr, san, customFields);
@@ -548,7 +713,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
                     //One click won't work for this implementation b/c we are missing enrollment params
                     if (productParameters.ContainsKey("Applicant Last Name"))
                     {
-                        var requestid = await _certificateDataReader.GetRequestIDBySerialNumber(
+                        var requestid = await GatewayCertificates.GetRequestIDBySerialNumber(
                             productParameters.GetValueOrDefault("PriorCertSN", ""));
                         if (!StoredRequestId.TryReadUuid(requestid, out uUId))
                         {
@@ -877,10 +1042,8 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
             Logger.LogTrace("End-entity certificate exported successfully.");
             return chain.EndEntityBase64;
         }
-        catch (Exception refused) when (refused is CaPluginException or CryptographicException)
+        catch (CaPluginException refused)
         {
-            // Documented since toolkit 0.1.0-preview.8: CaPluginException only. Still seen with it:
-            // CryptographicException, for a CERTIFICATE block with nothing in it.
             var certificate = FirstEndEntityOrEmpty(pemChain);
             if (certificate.Length == 0)
                 Logger.LogWarning(refused, "No valid certificate blocks found in input.");
@@ -898,13 +1061,12 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     ///     certificate.
     /// </summary>
     /// <remarks>
-    ///     <see cref="PemHelpers.SplitCertificates(string, bool)" /> leaves out a block that is not base64 or not a
-    ///     certificate. With toolkit 0.1.0-preview.8 it still returns a block with nothing in it, so
-    ///     <see cref="HoldsACertificate" /> leaves that one out.
+    ///     <see cref="PemHelpers.SplitCertificates(string, bool)" /> leaves out a block that is not base64, is not a
+    ///     certificate or has nothing in it.
     /// </remarks>
     private static string FirstEndEntityOrEmpty(string pemChain)
     {
-        var readable = PemHelpers.SplitCertificates(pemChain, skipUnreadable: true).Where(HoldsACertificate).ToList();
+        var readable = PemHelpers.SplitCertificates(pemChain, skipUnreadable: true);
 
         // The longest leading run of certificates with one end-entity among them ends at the first candidate.
         // While there is still more than one candidate, try without the last certificate.
@@ -916,21 +1078,6 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
                 }
 
         return string.Empty;
-    }
-
-    private static bool HoldsACertificate(string pemBlock)
-    {
-        try
-        {
-            if (!CertificateChain.TryParse(pemBlock, out var one) || one == null) return false;
-            one.Dispose();
-            return true;
-        }
-        catch (CryptographicException)
-        {
-            // An empty CERTIFICATE block: TryParse throws for it where it is documented to answer false.
-            return false;
-        }
     }
 
     private string ExportCollectionToPem(X509Certificate2Collection collection)

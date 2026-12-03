@@ -648,11 +648,21 @@ public class CSCGlobalCAPluginTests
     // ---------------------------------------------------------------------
 
     [Fact]
-    public async Task Enroll_NullProductInfo_ThrowsArgumentNullException()
+    public async Task Enroll_NullProductInfo_IsRefusedWithoutCallingTheCa()
     {
-        var plugin = MakePlugin();
-        await Assert.ThrowsAsync<ArgumentNullException>(() =>
-            plugin.Enroll("csr", "subject", new Dictionary<string, string[]>(), null!, RequestFormat.PKCS10, EnrollmentType.New));
+        // Decided 2026-12-03 (Q51): the base class catches every exception from enrollment, so the refusal is a
+        // FAILED result where it was an ArgumentNullException. Still no call to the CA: the strict mock fails
+        // the test on any.
+        var mockClient = new Mock<ICscGlobalClient>(MockBehavior.Strict);
+        var plugin = MakePlugin(mockClient);
+
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), null!,
+            RequestFormat.PKCS10, EnrollmentType.New);
+
+        Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
+        Assert.Null(result.CARequestID);
+        Assert.Contains("no product information", result.StatusMessage);
+        mockClient.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -666,8 +676,9 @@ public class CSCGlobalCAPluginTests
         var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
             RequestFormat.PKCS10, EnrollmentType.New);
 
+        // Decided 2026-12-03 (Q40): the base class's refusal and its text, where the plugin returned its own.
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
-        Assert.Contains("Disabled", result.StatusMessage);
+        Assert.Contains("The CA plugin is disabled (Enabled=false). Enable it in the CA configuration.", result.StatusMessage);
         mockClient.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -682,7 +693,7 @@ public class CSCGlobalCAPluginTests
         });
 
         var plugin = MakePlugin(mockClient);
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(), RequestFormat.PKCS10, EnrollmentType.New);
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), ProductInfo(), RequestFormat.PKCS10, EnrollmentType.New);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
         Assert.Equal("uuid-1", result.CARequestID);
@@ -699,7 +710,7 @@ public class CSCGlobalCAPluginTests
         });
 
         var plugin = MakePlugin(mockClient);
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
             RequestFormat.PKCS10, EnrollmentType.New);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
@@ -716,7 +727,7 @@ public class CSCGlobalCAPluginTests
         var plugin = MakePlugin(mockClient);
         var productInfo = ProductInfo(parameters: new Dictionary<string, string> { ["PriorCertSN"] = "ABC123" });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo, RequestFormat.PKCS10, EnrollmentType.New);
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo, RequestFormat.PKCS10, EnrollmentType.New);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
         mockClient.Verify(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -729,7 +740,7 @@ public class CSCGlobalCAPluginTests
         mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
 
         var plugin = MakePlugin(mockClient);
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
@@ -747,7 +758,7 @@ public class CSCGlobalCAPluginTests
         var plugin = MakePlugin(mockClient, certDataReader);
         var productInfo = ProductInfo(parameters: new Dictionary<string, string> { ["PriorCertSN"] = "ABC123" });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
@@ -782,7 +793,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -827,7 +838,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -847,7 +858,7 @@ public class CSCGlobalCAPluginTests
         var plugin = MakePlugin(mockClient, certDataReader);
         var productInfo = ProductInfo(parameters: new Dictionary<string, string> { ["PriorCertSN"] = "ABC123" });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
@@ -876,7 +887,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -923,7 +934,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -960,7 +971,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -991,7 +1002,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -1021,7 +1032,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -1054,7 +1065,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.NotNull(result.EnrollmentContext);
@@ -1083,7 +1094,7 @@ public class CSCGlobalCAPluginTests
         });
 
         var plugin = MakePlugin(mockClient);
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
             RequestFormat.PKCS10, EnrollmentType.New);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -1120,7 +1131,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
@@ -1141,7 +1152,7 @@ public class CSCGlobalCAPluginTests
         var plugin = MakePlugin(mockClient, certDataReader);
         var productInfo = ProductInfo(parameters: new Dictionary<string, string> { ["PriorCertSN"] = "ABC123" });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
@@ -1165,7 +1176,7 @@ public class CSCGlobalCAPluginTests
             ["Applicant Last Name"] = "Doe"
         });
 
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo,
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), productInfo,
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
@@ -1173,31 +1184,42 @@ public class CSCGlobalCAPluginTests
     }
 
     [Fact]
-    public async Task Enroll_UnhandledEnrollmentType_ReturnsNull()
+    public async Task Enroll_UnhandledEnrollmentType_ReturnsFailedAndOrdersNothing()
     {
+        // Decided 2026-12-03 (Q52): an explicit Renew or Reissue is answered with a FAILED result where it was
+        // null. As before: the custom fields call and no order.
         var mockClient = new Mock<ICscGlobalClient>();
         mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
 
         var plugin = MakePlugin(mockClient);
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
             RequestFormat.PKCS10, EnrollmentType.Renew);
 
-        Assert.Null(result);
+        Assert.NotNull(result);
+        Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
+        Assert.Null(result.CARequestID);
+        Assert.Contains("Unhandled enrollment type Renew for product CSC TrustedSecure OV", result.StatusMessage);
+        mockClient.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        mockClient.VerifyNoOtherCalls();
     }
 
     [Fact]
-    public async Task Enroll_ClientThrows_ReturnsFailureWithFlowSummaryAndErrorDetail()
+    public async Task Enroll_ClientThrows_ReturnsFailureNamingTheStepAndErrorDetail()
     {
+        // Decided 2026-12-03 (Q49): the base class's failure text, where the plugin returned its flow summary
+        // followed by "Enrollment failed: {message}". It still names the call that failed and the reason.
         var mockClient = new Mock<ICscGlobalClient>();
         mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("boom"));
 
         var plugin = MakePlugin(mockClient);
-        var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(), RequestFormat.PKCS10, EnrollmentType.New);
+        var result = await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(), ProductInfo(), RequestFormat.PKCS10, EnrollmentType.New);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
-        Assert.Contains("Flow: Enroll", result.StatusMessage);
+        Assert.Equal("operation=enroll; step=SubmitGetCustomFields; code=InvalidOperationException; detail=boom",
+            result.StatusMessage);
         Assert.Contains("SubmitGetCustomFields", result.StatusMessage);
         Assert.Contains("boom", result.StatusMessage);
+        mockClient.Verify(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     // ---------------------------------------------------------------------

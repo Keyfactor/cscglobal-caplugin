@@ -229,7 +229,7 @@ public class RequestIdTests
         var gateway = new Mock<ICertificateDataReader>();
         gateway.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync(stored);
 
-        var result = await MakePlugin(client, gateway).Enroll("csr", "CN=test", new Dictionary<string, string[]>(),
+        var result = await MakePlugin(client, gateway).Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(),
             RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         client.Verify(c => c.SubmitGetCertificateAsync(Uuid, It.IsAny<CancellationToken>()), Times.Once);
@@ -256,7 +256,7 @@ public class RequestIdTests
         var gateway = new Mock<ICertificateDataReader>();
         gateway.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync(stored);
 
-        var result = await MakePlugin(client, gateway).Enroll("csr", "CN=test", new Dictionary<string, string[]>(),
+        var result = await MakePlugin(client, gateway).Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(),
             RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         client.Verify(c => c.SubmitGetCertificateAsync(Uuid, It.IsAny<CancellationToken>()), Times.Once);
@@ -281,7 +281,7 @@ public class RequestIdTests
         gateway.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync(stored);
         gateway.Setup(r => r.GetExpirationDateByRequestId(It.IsAny<string>())).Returns(DateTime.Now.AddDays(30));
 
-        await MakePlugin(client, gateway).Enroll("csr", "CN=test", new Dictionary<string, string[]>(),
+        await MakePlugin(client, gateway).Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(),
             RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         gateway.Verify(r => r.GetExpirationDateByRequestId(stored), Times.Once);
@@ -298,7 +298,7 @@ public class RequestIdTests
         gateway.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync(TooShort);
         gateway.Setup(r => r.GetExpirationDateByRequestId(TooShort)).Returns(DateTime.Now.AddDays(30));
 
-        var result = await MakePlugin(client, gateway).Enroll("csr", "CN=test", new Dictionary<string, string[]>(),
+        var result = await MakePlugin(client, gateway).Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(),
             RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
@@ -324,7 +324,7 @@ public class RequestIdTests
         // Expired according to the Gateway, so a renewal.
         gateway.Setup(r => r.GetExpirationDateByRequestId(TooShort)).Returns(DateTime.Now.AddDays(-1));
 
-        var result = await MakePlugin(client, gateway).Enroll("csr", "CN=test", new Dictionary<string, string[]>(),
+        var result = await MakePlugin(client, gateway).Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(),
             RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result.Status);
@@ -349,7 +349,7 @@ public class RequestIdTests
         client.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new RegistrationResponse { Result = new Result { CommonName = "a.example.com", Status = new Status { Uuid = uuidFromTheCa! } } });
 
-        var result = await MakePlugin(client).Enroll("csr", "CN=test", new Dictionary<string, string[]>(),
+        var result = await MakePlugin(client).Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(),
             new EnrollmentProductInfo { ProductID = "CSC TrustedSecure OV", ProductParameters = new Dictionary<string, string>() },
             RequestFormat.PKCS10, EnrollmentType.New);
 

@@ -167,9 +167,10 @@ public class CertificateChainTests
     }
 
     [Fact]
-    public void OldInput_EmptyBlock_ToolkitThrowsAnExceptionItDoesNotDocument_PluginStillAnswersEmpty()
+    public void OldInput_EmptyBlock_ToolkitThrows_PluginStillAnswersEmpty()
     {
-        Assert.Throws<CryptographicException>(() => CertificateChain.Parse(EmptyBlock));
+        // Since toolkit 0.1.0-preview.9 the documented exception; before it, CryptographicException.
+        Assert.Throws<CaPluginException>(() => CertificateChain.Parse(EmptyBlock));
         Assert.Equal("", Plugin(EmptyBlock));
     }
 
@@ -244,7 +245,7 @@ public class CertificateChainTests
         new object[] { "an unrelated self-signed certificate, a leaf and its CA", Pem(A) + Pem(Leaf) + Pem(Intermediate), "throws CaPluginException", A.Subject },
         // A block that holds no certificate next to one that does: the old parser skipped the bad block.
         new object[] { "a leaf, then a block that is not a certificate", Pem(Leaf) + NotACertificateBlock, "throws CaPluginException", Leaf.Subject },
-        new object[] { "a leaf, then an empty block", Pem(Leaf) + EmptyBlock, "throws CryptographicException", Leaf.Subject },
+        new object[] { "a leaf, then an empty block", Pem(Leaf) + EmptyBlock, "throws CaPluginException", Leaf.Subject },
         // No certificate at all: the old parser answered "".
         new object[] { "a block without its END line", Pem(Leaf).Replace("-----END CERTIFICATE-----", ""), "throws CaPluginException", "" },
         new object[] { "a TRUSTED CERTIFICATE block", Pem(Leaf).Replace("CERTIFICATE", "TRUSTED CERTIFICATE"), "throws CaPluginException", "" },

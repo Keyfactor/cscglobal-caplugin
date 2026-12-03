@@ -63,6 +63,12 @@ These are not negotiable. If one of them blocks you, stop and say so; do not wor
 | Settings | a class deriving from `PluginConfigBase` with `[Setting]` on each property; `Aliases` for an old name |
 | A shared setting from `PluginConfigBase` the plugin names differently, defaults differently, shows as another type, or never offered | `[SettingOverride(nameof(PageSize), Name = ..., Default = ..., AnnotationType = ..., Remove = ...)]` on the settings class |
 | Keeping a malformed value from refusing the whole configuration, as the old parsing did | `new ConfigBinder { Lenient = true }`; from stage M5, override `LenientSettings` on the plugin class |
+| Setting names that were always read in exact case | from stage M5, override `CaseSensitiveSettings` on the plugin class |
+| Knowing which values the binder refused or what it warned about | from stage M5, override `OnBound`; build clients in `OnConfigured` |
+| A status message that already carries the plugin's own summary | override `AppendEnrollSummary` to return false |
+| The CSR text exactly as the Gateway sent it, or whether the Gateway left renew or reissue to the plugin | `EnrollContext.CsrText`, `EnrollContext.RequestedKind` |
+| A revocation without a record read first, as the old code did | override `GuardRevocations` to return false |
+| No key rule before the CA is called, as the old code had none | override `KeyPolicy` to return `new KeyPolicy()` |
 | The order settings are listed in, when operators are used to one | `[SettingOrder("First", "Second", ...)]` on the settings class |
 | A default shown to the Gateway that differs from the one bound | `SettingOverride(..., AnnotationDefault = "5")`; `Default = ""` shows an empty default |
 | Knowing which values a lenient binder ignored | `BindResult.Refused` |
