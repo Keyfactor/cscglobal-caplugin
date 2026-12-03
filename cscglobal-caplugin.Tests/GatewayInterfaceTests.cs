@@ -572,27 +572,33 @@ public class GatewayInterfaceTests
     }
 
     // The CSR text reaches RequestManager exactly as the Gateway sent it (EnrollContext.CsrText, toolkit
-    // 0.1.0-preview.9), so the "csr" field is what the plugin sent for the same text before stage M5, also for a
-    // form it was not written for (baseline D25, Q8): PEM lines are wrapped again as they come, headers included.
+    // 0.1.0-preview.9). One line of base64 is sent in the "csr" field as it always was. Until 2026-12-03 every
+    // other form was cut every 64 characters as it came, headers included (D25); since then base64 with line
+    // breaks is sent as the same base64 on one line would be, and PEM is sent as well-formed PEM (baseline
+    // section 14, Decided 2026-12-03; Q8).
     public static IEnumerable<object[]> CsrForms()
     {
         var lines = Enumerable.Range(0, (Csr.Length + 63) / 64)
             .Select(i => Csr.Substring(i * 64, Math.Min(64, Csr.Length - i * 64))).ToList();
         var pem = "-----BEGIN CERTIFICATE REQUEST-----\r\n" + string.Join("\r\n", lines) +
                   "\r\n-----END CERTIFICATE REQUEST-----\r\n";
+        // Written out here, not taken from the code under test: lines of 64 characters, "\n" between them.
+        var wrapped = string.Join("\n", lines);
+        var wellFormedPem = "-----BEGIN CERTIFICATE REQUEST-----\n" + wrapped + "\n-----END CERTIFICATE REQUEST-----";
         return new[]
         {
-            new object[] { "base64 on one line", Csr },
-            new object[] { "base64 with line breaks", string.Join("\n", lines) },
-            new object[] { "PEM with CRLF", pem },
-            new object[] { "PEM with LF", pem.Replace("\r\n", "\n") },
-            new object[] { "PEM with blanks around it", "  " + pem + "  \n" }
+            new object[] { "base64 on one line", Csr, wrapped },
+            new object[] { "base64 with line breaks", string.Join("\n", lines), wrapped },
+            new object[] { "PEM with CRLF", pem, wellFormedPem },
+            new object[] { "PEM with LF", pem.Replace("\r\n", "\n"), wellFormedPem },
+            new object[] { "PEM with blanks around it", "  " + pem + "  \n", wellFormedPem }
         };
     }
 
     [Theory]
     [MemberData(nameof(CsrForms))]
-    public async Task Enroll_SendsTheCsrTextAsTheGatewayGaveIt_WrappedAsItAlwaysWas(string what, string csr)
+    public async Task Enroll_SendsOneLineOfBase64WrappedAsItAlwaysWas_AndPemAsWellFormedPem(string what, string csr,
+        string expectedText)
     {
         RegistrationRequest? registration = null;
         ReissueRequest? reissue = null;
@@ -612,8 +618,9 @@ public class GatewayInterfaceTests
         await plugin.Enroll(csr, "CN=a.example.com", new Dictionary<string, string[]>(), RenewableProduct(),
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
-        Assert.True(CsrFieldAsAlwaysSent(csr) == registration!.Csr, $"new enrollment, {what}");
-        Assert.True(CsrFieldAsAlwaysSent(csr) == reissue!.Csr, $"reissue, {what}");
+        var expected = Convert.ToBase64String(Encoding.UTF8.GetBytes(expectedText));
+        Assert.True(expected == registration!.Csr, $"new enrollment, {what}");
+        Assert.True(expected == reissue!.Csr, $"reissue, {what}");
     }
 
     [Fact]

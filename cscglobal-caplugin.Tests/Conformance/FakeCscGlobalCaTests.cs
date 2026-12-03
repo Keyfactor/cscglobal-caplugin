@@ -4,11 +4,13 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using Keyfactor.AnyGateway.Extensions;
 using Keyfactor.CAPlugin.Toolkit.Testing;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal;
 using Keyfactor.PKI.Enums.EJBCA;
 using Moq;
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace CscGlobalCAPluginTests.Conformance;
@@ -246,15 +248,43 @@ public class FakeCscGlobalCaTests
         Assert.Equal((int)EndEntityStatus.GENERATED, (await plugin.GetSingleRecord(second.Uuid)).Status);
     }
 
+    // A copy of the expression RequestManager.Pemify was until 2026-12-03 (defect D25), to show which requests
+    // it broke. Do not "fix" it.
+    private static string PemifyAsItWas(string ss) =>
+        ss.Length <= 64 ? ss : ss.Substring(0, 64) + "\n" + PemifyAsItWas(ss.Substring(64));
+
+    // The text inside the "csr" field of the order requests the fake CA received, in order.
+    private static List<string> CsrTextsSent(FakeCscGlobalCa ca) =>
+        ca.Handler.Requests
+            .Where(r => r.Method == HttpMethod.Post)
+            .Select(r => Encoding.UTF8.GetString(Convert.FromBase64String((string)JObject.Parse(r.Body!)["csr"]!)))
+            .ToList();
+
+    // Header line, lines of 64 base64 characters and a shorter or equal last one, footer line, "\n" between
+    // them and nothing after the footer. Returns the bytes the base64 stands for.
+    private static byte[] AssertWellFormedPem(string pem, string label, string what)
+    {
+        Assert.False(pem.Contains('\r'), $"{what}: a carriage return");
+        var lines = pem.Split('\n');
+        Assert.True(lines.Length >= 3, $"{what}: {lines.Length} lines");
+        Assert.True(lines[0] == $"-----BEGIN {label}-----", $"{what}: header '{lines[0]}'");
+        Assert.True(lines[^1] == $"-----END {label}-----", $"{what}: footer '{lines[^1]}'");
+        for (var i = 1; i < lines.Length - 1; i++)
+            Assert.True(i == lines.Length - 2 ? lines[i].Length is >= 1 and <= 64 : lines[i].Length == 64,
+                $"{what}: line {i} has {lines[i].Length} characters");
+        return Convert.FromBase64String(string.Concat(lines[1..^1]));
+    }
+
     /// <summary>
-    ///     Defect D25, as it was and is: the plugin puts a line break after every 64 characters of whatever
-    ///     request text the Gateway supplies. For a request supplied as PEM with header and footer, which is what
-    ///     the conformance suite supplies, the footer line ends up with a line break inside it for some lengths of
-    ///     the request. A CA that reads the text as PEM cannot read those; one that drops every blank first can.
-    ///     Which of the two the real CA is, is not known.
+    ///     Defect D25, fixed (baseline section 14, Decided 2026-12-03). The plugin used to put a line break after
+    ///     every 64 characters of whatever request text the Gateway supplied; for a request supplied as PEM with
+    ///     header and footer, which is what the conformance suite supplies, the footer line ended up with a line
+    ///     break inside it for some lengths of the request, and the fake CA, which reads the text as PEM, refused
+    ///     those. Now every length is sent as well-formed PEM of the same request and the fake CA reads each one,
+    ///     without repairing anything.
     /// </summary>
     [Fact]
-    public async Task ARequestSuppliedAsPem_IsSentWithALineBreakInsideItsFooterForSomeLengths_AndOnlyARepairingCaReadsThose()
+    public async Task ARequestSuppliedAsPem_IsSentAsWellFormedPemForEveryLength_AndAStrictCaReadsEachOne()
     {
         using var strict = NewCa();
         using var repairing = NewCa();
@@ -263,39 +293,92 @@ public class FakeCscGlobalCaTests
         var onRepairing = Start(repairing);
         using var key = RSA.Create(2048);
 
-        var brokenSeen = 0;
-        var intactSeen = 0;
+        var brokenBefore = 0;
+        var requests = new List<byte[]>();
         for (var length = 1; length <= 30; length++)
         {
             var subject = $"CN={new string('a', length)}.example.test";
-            var pem = PemEncoding.WriteString("CERTIFICATE REQUEST",
-                new CertificateRequest(subject, key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
-                    .CreateSigningRequest());
-            var footerBroken = !RequestManager.Pemify(pem).Contains("-----END CERTIFICATE REQUEST-----");
-            if (footerBroken) brokenSeen++;
-            else intactSeen++;
+            var der = TestCsr.Der(subject, key);
+            var pem = PemEncoding.WriteString("CERTIFICATE REQUEST", der);
+            requests.Add(der);
+            if (!PemifyAsItWas(pem).Contains("-----END CERTIFICATE REQUEST-----")) brokenBefore++;
 
             var fromStrict = await onStrict.Enroll(pem, subject, new Dictionary<string, string[]>(), Product(),
                 RequestFormat.PKCS10, EnrollmentType.New);
             var fromRepairing = await onRepairing.Enroll(pem, subject, new Dictionary<string, string[]>(), Product(),
                 RequestFormat.PKCS10, EnrollmentType.New);
 
-            if (footerBroken)
-            {
-                Assert.Equal((int)EndEntityStatus.FAILED, fromStrict.Status);
-                Assert.EndsWith("\n\nThe certificate request could not be read.", fromStrict.StatusMessage);
-            }
-            else
-            {
-                Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, fromStrict.Status);
-            }
-
+            Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, fromStrict.Status);
             Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, fromRepairing.Status);
         }
 
-        Assert.True(brokenSeen > 0, "No request of these lengths had its footer broken.");
-        Assert.True(intactSeen > 0, "Every request of these lengths had its footer broken.");
-        Assert.Equal(intactSeen, strict.Orders.Count);
+        // These lengths include ones the old expression broke, and ones it did not.
+        Assert.InRange(brokenBefore, 1, 29);
+        Assert.Equal(30, strict.Orders.Count);
         Assert.Equal(30, repairing.Orders.Count);
+
+        var sent = CsrTextsSent(strict);
+        Assert.Equal(30, sent.Count);
+        for (var i = 0; i < sent.Count; i++)
+            Assert.Equal(requests[i], AssertWellFormedPem(sent[i], "CERTIFICATE REQUEST", $"request {i + 1}"));
+    }
+
+    public static IEnumerable<object[]> PemForms()
+    {
+        foreach (var label in new[] { "CERTIFICATE REQUEST", "NEW CERTIFICATE REQUEST" })
+        foreach (var lineEnd in new[] { "\n", "\r\n" })
+        foreach (var width in new[] { 64, 76 })
+            yield return new object[] { label, lineEnd, width };
+    }
+
+    /// <summary>
+    ///     Through the plugin as the Gateway calls it: a real request supplied as PEM reaches the CA, in the
+    ///     <c>csr</c> field, as well-formed PEM with the header it was given and the same DER, and the order is
+    ///     accepted by the fake CA that repairs nothing.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(PemForms))]
+    public async Task Enroll_WithAPemCsr_SendsWellFormedPemOfTheSameRequestInTheCsrField(string label, string lineEnd,
+        int width)
+    {
+        using var ca = NewCa();
+        var plugin = Start(ca);
+
+        foreach (var (subject, keySize) in new[]
+                 {
+                     ("CN=a.example.test", 2048), ("CN=a-longer-name-than-the-first.example.test, O=Example", 2048),
+                     (TestCsr.Subject, 3072), ("CN=four-thousand-and-ninety-six.example.test", 4096)
+                 })
+        {
+            var der = TestCsr.Der(subject, keySize);
+            foreach (var pem in new[]
+                     {
+                         TestCsr.Pem(der, label, lineEnd, width),
+                         TestCsr.Pem(der, label, lineEnd, width).TrimEnd(),
+                         " " + lineEnd + TestCsr.Pem(der, label, lineEnd, width) + lineEnd
+                     })
+            {
+                var ordersBefore = ca.Orders.Count;
+                var sentBefore = CsrTextsSent(ca).Count;
+
+                var result = await plugin.Enroll(pem, subject, new Dictionary<string, string[]>(), Product(),
+                    RequestFormat.PKCS10, EnrollmentType.New);
+
+                var allSent = CsrTextsSent(ca);
+                Assert.Equal(sentBefore + 1, allSent.Count);
+                var sent = allSent[^1];
+                Assert.Equal(der, AssertWellFormedPem(sent, label, $"{subject}, RSA {keySize}"));
+                Assert.Equal(der, Convert.FromBase64String(sent[PemEncoding.Find(sent).Base64Data]));
+
+                // The fake CA's signer (the toolkit's FakeCa) reads the label CERTIFICATE REQUEST only, so its
+                // answer is asserted for that label. The other label is sent as it was given; what the fake or
+                // the real CA makes of it is not asserted here and not known (baseline Q8).
+                if (label == "CERTIFICATE REQUEST")
+                {
+                    Assert.True((int)EndEntityStatus.EXTERNALVALIDATION == result.Status, result.StatusMessage);
+                    Assert.Equal(ordersBefore + 1, ca.Orders.Count);
+                }
+            }
+        }
     }
 }

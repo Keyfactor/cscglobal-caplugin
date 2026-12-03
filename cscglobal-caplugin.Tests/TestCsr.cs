@@ -30,10 +30,33 @@ internal static class TestCsr
         return Convert.ToBase64String(der);
     }
 
-    private static byte[] Der()
+    /// <summary>
+    ///     A PKCS#10 request (SHA-256) for the subject given, in DER, with a new RSA key of the size given that is
+    ///     thrown away. Another subject or key size gives a request of another length.
+    /// </summary>
+    public static byte[] Der(string subject, int rsaKeySize = 2048)
     {
-        using var key = RSA.Create(2048);
-        var request = new CertificateRequest(Subject, key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        return request.CreateSigningRequest();
+        using var key = RSA.Create(rsaKeySize);
+        return Der(subject, key);
     }
+
+    /// <summary>The same for a key the caller keeps, so that many requests need one key only.</summary>
+    public static byte[] Der(string subject, RSA key) =>
+        new CertificateRequest(subject, key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSigningRequest();
+
+    /// <summary>
+    ///     A request in DER written as PEM: the header line for the label, the base64 in lines of the width
+    ///     given, the footer line, each line ended as given, the last one too.
+    /// </summary>
+    public static string Pem(byte[] der, string label = "CERTIFICATE REQUEST", string lineEnd = "\n", int width = 64)
+    {
+        var base64 = Convert.ToBase64String(der);
+        var text = new System.Text.StringBuilder($"-----BEGIN {label}-----{lineEnd}");
+        for (var start = 0; start < base64.Length; start += width)
+            text.Append(base64, start, Math.Min(width, base64.Length - start)).Append(lineEnd);
+        return text.Append($"-----END {label}-----{lineEnd}").ToString();
+    }
+
+    private static byte[] Der() => Der(Subject);
 }

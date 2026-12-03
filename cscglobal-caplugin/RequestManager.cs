@@ -21,8 +21,81 @@ public class RequestManager
 {
     private readonly ILogger Logger = LogHandler.GetClassLogger<RequestManager>();
 
-    public static Func<string, string> Pemify = ss =>
-        ss.Length <= 64 ? ss : ss.Substring(0, 64) + "\n" + Pemify(ss.Substring(64));
+    private const int PemLineWidth = 64;
+
+    // The two labels a PKCS#10 request is written with.
+    private static readonly string[] CsrPemLabels = { "CERTIFICATE REQUEST", "NEW CERTIFICATE REQUEST" };
+
+    /// <summary>
+    ///     The text of the "csr" field, before it is base64 encoded, for the CSR text the Gateway supplied.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         Base64 without a PEM header: every blank and line break is removed and a "\n" is put after every 64
+    ///         characters, with none at the end. No header is added. For one line of base64 this is what the plugin
+    ///         has always sent.
+    ///     </para>
+    ///     <para>
+    ///         PEM with a header and footer of the same label ("CERTIFICATE REQUEST" or "NEW CERTIFICATE REQUEST"),
+    ///         with or without blanks around it: the header line as given, the base64 between the two lines without
+    ///         its blanks and line breaks and wrapped at 64 characters, the footer line as given, joined with "\n",
+    ///         with none at the end.
+    ///     </para>
+    ///     <para>
+    ///         Any other text that has a PEM boundary ("-----") in it is cut every 64 characters as it came, which
+    ///         is what was done with every text before. An empty text is returned as it is.
+    ///     </para>
+    /// </remarks>
+    /// <exception cref="NullReferenceException">The text is null, as it always was.</exception>
+    public static string Pemify(string csr)
+    {
+        if (csr.Length == 0) return csr;
+
+        var text = csr.Trim();
+        foreach (var label in CsrPemLabels)
+        {
+            var header = $"-----BEGIN {label}-----";
+            var footer = $"-----END {label}-----";
+            if (text.Length < header.Length + footer.Length ||
+                !text.StartsWith(header, StringComparison.Ordinal) ||
+                !text.EndsWith(footer, StringComparison.Ordinal))
+                continue;
+
+            var body = WithoutWhitespace(text.Substring(header.Length, text.Length - header.Length - footer.Length));
+            // A second boundary between the two lines: not one request, left to the rule for any other text.
+            if (body.Contains("-----", StringComparison.Ordinal)) break;
+
+            var pem = new StringBuilder(header).Append('\n');
+            if (body.Length > 0) AppendWrapped(pem, body).Append('\n');
+            return pem.Append(footer).ToString();
+        }
+
+        if (text.Contains("-----", StringComparison.Ordinal))
+            return AppendWrapped(new StringBuilder(), csr).ToString();
+
+        return AppendWrapped(new StringBuilder(), WithoutWhitespace(text)).ToString();
+    }
+
+    private static string WithoutWhitespace(string text)
+    {
+        var packed = new StringBuilder(text.Length);
+        foreach (var c in text)
+            if (!char.IsWhiteSpace(c))
+                packed.Append(c);
+        return packed.ToString();
+    }
+
+    // A "\n" after every 64 characters, none after the last line.
+    private static StringBuilder AppendWrapped(StringBuilder target, string text)
+    {
+        for (var start = 0; start < text.Length; start += PemLineWidth)
+        {
+            if (start > 0) target.Append('\n');
+            target.Append(text, start, Math.Min(PemLineWidth, text.Length - start));
+        }
+
+        return target;
+    }
 
     // Certificate type codes (see ProductIdToCodeMap below) that carry multiple names
     // and therefore need SubjectAlternativeNames populated on the registration request.

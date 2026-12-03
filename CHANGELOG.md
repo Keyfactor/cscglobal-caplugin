@@ -25,6 +25,7 @@ Fixed
 - An enrollment with a product ID the plugin does not offer is refused with "Unknown product ..." instead of being sent to CSC as an invalid certificate type.
 - A revocation that CSC refuses without giving a reason is now reported as an error. It was returned as a status number instead of an error.
 - A record lookup no longer calls CSC when the CA is disabled.
+- A CSR supplied in PEM form (with its BEGIN and END CERTIFICATE REQUEST lines) is now sent to CSC as well-formed PEM. Before, the text could be re-wrapped with a line break inside its last line. A CSR supplied as base64 with line breaks and no header is now sent as the same base64 on one line would be. Requests supplied as a single line of base64 are sent exactly as before.
 
 v1.2.0
 - Added support for CSC TrustedSecure EV, Multiple Names; CSC TrustedSecure OV Wildcard, Multiple Names; and CSC TrustedSecure DV Wildcard, Multiple Names certificate products
@@ -44,7 +45,7 @@ v.1.1.1
 - Fixed Issue Template Configuration Params Missing and Certificate Profile Mapping Not Present
 
 v.1.0.2
-- Warning: enrollment field/template parameter with the name "CN DCV Email (admin@example.com)" has been renamed to "CN DCV Email" to make it compatible with the REST gateway. "Aplicant Pgone (+nn.nnnnnnnn)" has also been renamed to "Applicant Phone".
+- Warning: enrollment field/template parameter with the name "CN DCV Email (admin@boingy.com)" has been renamed to "CN DCV Email" to make it compatible with the REST gateway. "Aplicant Pgone (+nn.nnnnnnnn)" has also been renamed to "Applicant Phone".
 - Updated dependencies.
 - Added support for default values via enrollment parameters configured in the AnyGateway REST certificate template.
 - Fixed issue with non-ASCII characters breaking the gateway.

@@ -39,8 +39,8 @@ namespace CscGlobalCAPluginTests.Conformance;
 ///         <item>Revoking an order that is already revoked, or not issued, is refused with 400.</item>
 ///         <item>A certificate type outside 0 to 9 is refused with 400 (the plugin sends -1 for a product it does not know).</item>
 ///         <item>
-///             The <c>csr</c> text is read as the plugin has always sent it: base64 lines without the PEM header and
-///             footer, which are put around it here. Text that arrives with a header is handed to the signer as it
+///             The <c>csr</c> text is read as the plugin sends it. A request supplied as base64: base64 lines without the PEM header and
+///             footer, which are put around it here. A request supplied as PEM: PEM with its header and footer. Text that arrives with a header is handed to the signer as it
 ///             arrived; nothing is repaired unless <see cref="RepairsBrokenCsrText" /> is set. A request the signer
 ///             cannot read is refused with 400.
 ///         </item>
@@ -113,9 +113,10 @@ internal sealed class FakeCscGlobalCa : IDisposable
     /// <summary>
     ///     True makes the fake CA read a <c>csr</c> text whose PEM header or footer has a line break inside it, by
     ///     dropping every blank before it reads the text. False (the default) hands such text to the signer as it
-    ///     arrived, and the signer refuses it. The plugin sends such text for a request the Gateway supplies as PEM
-    ///     with header and footer, for some lengths of the request (docs/migration-baseline.md, D25). What the real
-    ///     CA does with it is not known, so the default repairs nothing.
+    ///     arrived, and the signer refuses it. Until defect D25 was fixed (docs/migration-baseline.md, section 14,
+    ///     Decided 2026-12-03) the plugin sent such text for a request the Gateway supplied as PEM with header and
+    ///     footer, for some lengths of the request; it now sends well-formed PEM, which needs no repair. What the
+    ///     real CA did with the broken text was never established, so the default repairs nothing.
     /// </summary>
     public bool RepairsBrokenCsrText { get; set; }
 
@@ -266,9 +267,9 @@ internal sealed class FakeCscGlobalCa : IDisposable
         });
     }
 
-    // The csr field is base64 of the text the plugin built. The plugin has always sent the base64 lines of the
-    // request without the PEM header and footer; they are added here. Text that already has a header is used as
-    // it arrived.
+    // The csr field is base64 of the text the plugin built. For a request the Gateway supplies as base64 the
+    // plugin sends the base64 lines without the PEM header and footer; they are added here. Text that already
+    // has a header (a request supplied as PEM) is used as it arrived.
     private string? PemRequestFrom(string? csrField)
     {
         if (string.IsNullOrWhiteSpace(csrField)) return null;
