@@ -73,9 +73,11 @@ text in results shown to requesters. Change nothing else. Run dotnet build and d
 Read AGENTS.md and docs/migration-baseline.md. Move the CA connection settings into one class deriving from
 PluginConfigBase, with [Setting] on each property: same names (or the old name as an alias), same defaults, secrets
 marked, and a description an operator can act on. Replace the hand-written parsing in Initialize and the hand-written
-connection validation with the toolkit's binder. Where the old code accepted a malformed value and fell back to a
-default, and the binder would now refuse it, list each case as a proposed behaviour change and keep the old behaviour
-unless the baseline says otherwise. Add a test per setting for: bound, defaulted, and malformed. Run dotnet build and
+connection validation with the toolkit's binder. Use SettingOverride for the settings PluginConfigBase brings along:
+rename the ones the plugin already has under another name, keep its defaults and the types it shows, and remove the ones
+it never offered. Where the old code accepted a malformed value and fell back to a default, bind leniently so it still
+does, and list each remaining difference as a proposed behaviour change. Compare what GetCAConnectorAnnotations returns
+before and after, field by field. Add a test per setting for: bound, defaulted, and malformed. Run dotnet build and
 dotnet test.
 ```
 

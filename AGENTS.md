@@ -61,6 +61,8 @@ These are not negotiable. If one of them blocks you, stop and say so; do not wor
 | You need | Use |
 |---|---|
 | Settings | a class deriving from `PluginConfigBase` with `[Setting]` on each property; `Aliases` for an old name |
+| A shared setting from `PluginConfigBase` the plugin names differently, defaults differently, shows as another type, or never offered | `[SettingOverride(nameof(PageSize), Name = ..., Default = ..., AnnotationType = ..., Remove = ...)]` on the settings class |
+| Keeping a malformed value from refusing the whole configuration, as the old parsing did | `new ConfigBinder { Lenient = true }`; from stage M5, override `LenientSettings` on the plugin class |
 | Settings other plugins share | `[SettingGroup]` with `RequesterFields`, `OrganizationFields`, `ValidityFields`, `RenewalFields` |
 | An HTTP client | `HttpClientBuilder.Build(options, logger, handler)` |
 | JSON calls | `JsonApiClient`; it throws `CaApiException` with a redacted excerpt |
