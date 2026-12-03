@@ -419,8 +419,10 @@ public class CscGlobalClientTests
 
     private static void AssertHeadersAsBefore(HttpRequestMessage request)
     {
-        // Accept, Authorization and apikey, in that order, and nothing else: no User-Agent.
-        Assert.Equal(new[] { "Accept", "Authorization", "apikey" }, request.Headers.Select(h => h.Key).ToArray());
+        // Accept, Authorization and apikey, and nothing else: no User-Agent. The order they are sent in is not
+        // checked: HTTP gives no meaning to the order of headers with different names.
+        Assert.Equal(new[] { "Accept", "apikey", "Authorization" },
+            request.Headers.Select(h => h.Key).OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray());
         Assert.Equal("application/json", Assert.Single(request.Headers.GetValues("Accept")));
         Assert.Equal("Bearer test-bearer-token", Assert.Single(request.Headers.GetValues("Authorization")));
         Assert.Equal("test-api-key", Assert.Single(request.Headers.GetValues("apikey")));

@@ -92,7 +92,6 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
             AllowInsecureHttp = true
         };
         if (retryDelay != null) options.Retry.Delay = retryDelay;
-        options.AuthenticationHandlers.Add(() => new HeaderOrderHandler());
 
         _http = HttpClientBuilder.Build(options, Logger, handler);
         // CSC needs two fixed headers on every request. The credentials are fixed, so a 401 is an error, as it
@@ -393,27 +392,5 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
         var length = enoughToRecognize;
         while (at + length < text.Length && length < csr.Length && text[at + length] == csr[length]) length++;
         return text[..at] + Redactor.Csr(csr) + text[(at + length)..];
-    }
-
-    /// <summary>
-    ///     Keeps the order of the request headers as the CA has always received them: <c>Accept</c>, then
-    ///     <c>Authorization</c> and <c>apikey</c>. <see cref="JsonApiClient" /> adds the authenticator's headers before
-    ///     <c>Accept</c> and has no setting for the order.
-    /// </summary>
-    private sealed class HeaderOrderHandler : DelegatingHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
-            CancellationToken cancellationToken)
-        {
-            foreach (var name in new[] { "Authorization", "apikey" })
-            {
-                if (!request.Headers.TryGetValues(name, out var values)) continue;
-                var kept = values.ToArray();
-                request.Headers.Remove(name);
-                request.Headers.TryAddWithoutValidation(name, kept);
-            }
-
-            return base.SendAsync(request, cancellationToken);
-        }
     }
 }
