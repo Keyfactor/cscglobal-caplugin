@@ -137,6 +137,12 @@ Parameters read but not annotated:
 Renamed in the past (root `CHANGELOG.md`:19): `CN DCV Email (admin@boingy.com)` became `CN DCV Email`, and
 `Aplicant Pgone (+nn.nnnnnnnn)` became `Applicant Phone`. The code accepts neither old name today.
 
+Since stage M5 (run 7) the twelve parameters are declared in `cscglobal-caplugin/CscGlobalProductConfig.cs` and the
+base class builds the annotations from that class (`ProductConfigType`): the same names, order, comments, types,
+defaults and hidden flags (section 6.20). The values are still read with `GetOptionalParam` from the parameters as
+the Gateway sent them. Since run 5 the base class hands those over in a dictionary that matches names without
+regard to case (section 14, found in run 7).
+
 ---
 
 ## 4. Product ids
@@ -173,6 +179,10 @@ Older names accepted (`legacyProductIdAliases`, K:39-49), each resolved to the c
 - Matching is case-insensitive everywhere: validation P:669-673, alias dictionary K:40, code map RM:334.
 - An unknown product id at enrollment is not refused: the code is `"-1"` and the request is sent (RM:360; test TRM:380).
 - Tests: TRM:369-389 (every name to its code and optional sections), TP:945 (older name on reissue).
+- Since stage M5 (run 7) the 17 names are the base class's `ProductIds`, in the same order, and the base class's
+  `GetProductIds` hands them to the Gateway. The base class compares a product id with them character by character
+  without regard to case, in product validation and (since run 5) in enrollment; the plugin's validation compared
+  by the rules of the invariant culture (section 6.20).
 
 ---
 
@@ -283,6 +293,8 @@ blocking wait in get single record (6.10, D3) is gone. The line numbers in this 
 - Product id found in the canonical list (case-insensitive) or the alias dictionary: Information, return (P:669-681).
 - Otherwise: Error logged and `ArgumentException("Cannot find {ProductID}", "ProductId")` thrown (P:675-679; test TP:1107).
 - A null `productInfo` throws `NullReferenceException` at P:669-670. Template parameters are not validated.
+- Since stage M5 (run 7) this is the base class's method and the `ValidateProductAsync` hook; a product id the
+  plugin does not offer is refused by the base class with another exception, also on a disabled CA: section 6.20.
 
 ### 6.4 Ping (P:599-621)
 
@@ -942,7 +954,8 @@ Gateway shows of the appended summary and of the new failure texts; whether the 
 ### 6.19 Renew, reissue and the decision between them since stage M5 (run 6)
 
 The decision is made in the base class hook `ResolveRenewOrReissueAsync`, and the renewal and the reissue are the
-hooks `RenewAsync` and `ReissueAsync`. Product validation and the annotations are not moved.
+hooks `RenewAsync` and `ReissueAsync`. Product validation and the annotations are not moved (they were in run 7,
+section 6.20).
 
 **The decision hook** (`ResolveRenewOrReissueAsync`, which hands on to `DecideRenewOrReissueAsync`) reads
 `PriorCertSN` from the product parameters it is handed and, when there is one, makes the lookups of 6.5 and 6.7 in
@@ -1066,6 +1079,187 @@ Not observed: anything against a real Gateway or the real CA; whether the Gatewa
 hooks of one request run in one asynchronous flow under every host (the bridge above fails closed if not); a
 cancelled token (the hooks pass theirs to the client where the old code passed none; the Gateway cannot cancel an
 enrollment).
+
+### 6.20 Product validation, the product ids and the annotations since stage M5 (run 7)
+
+The plugin's own `ValidateProductInfo`, `GetTemplateParameterAnnotations` and `GetProductIds` are gone. The Gateway
+reaches the base class's methods. `ProductIds` is the list itself (the ten current names, then the seven older
+ones); `ProductConfigType` names the new class `CscGlobalProductConfig`, from which the base class builds the
+template parameter annotations; `ValidateProductAsync` is overridden. **One method could not go:**
+`GetCAConnectorAnnotations` is still hidden by the plugin, now as four lines around the base class's, because the
+base class gives the two secrets no default where the Gateway has always been given an empty text (below). The class
+therefore still names `IAnyCAPlugin` itself, for that method and for `Initialize`.
+
+Everything below was observed by running the plugin through `IAnyCAPlugin` and, side by side, the plugin's old
+methods and the base class's on the same object, with a capturing logger (temporary probes, removed). The toolkit's
+documentation names the members; what the base class checks, in which order, with which exception and text, and
+what it does with the connection information, is not in it.
+
+**Product ids.** The same 17 names in the same order, as a `List<string>`, also before `Initialize` (compared
+element by element with what the old method returned; test
+`GetProductIds_AreTheTenCurrentNamesThenTheSevenOlderOnes_InTheirOrder`).
+
+**Connection setting annotations** (old method against the base class's, field by field):
+
+| Setting | Name, place in the order, `Type`, `Hidden`, `Comments` | `DefaultValue` before | `DefaultValue` from the base class |
+|---|---|---|---|
+| `Enabled`, `CscGlobalUrl`, `DefaultPageSize`, `SyncFilterDays`, `RenewalWindowDays` | Same | `"true"`, `""`, `"100"`, `"5"`, `"30"` | Same |
+| `ApiKey`, `BearerToken` | Same (`String`, hidden, the description with the toolkit's ` Secret. Accepts the value itself (least preferred).`) | `""` | **null** |
+
+The toolkit shows no default for a secret and has no switch for it: `[Setting(Secret = true, Default = "")]`,
+`[SettingOverride(…, Default = "")]` and `[SettingOverride(…, AnnotationDefault = "")]` were each tried on a probe
+class and each gave null. The M2 test `Annotations_AreTheSevenSettingsInTheirOldOrder_WithTheOldTypeDefaultAndHiddenFlag`
+pins `""`, and the stage says it must pass unchanged. So the plugin keeps a `public new GetCAConnectorAnnotations`
+that calls the base class's and puts `""` where a default is null. It is the one thing left of that method;
+`CscGlobalConfig.ConnectorAnnotations()`, which the old method read, is deleted. Without those four lines the
+Gateway would be handed null for the two secrets and that one test would fail (Q58).
+
+**Template parameter annotations.** Identical: the twelve names in the old order, each with the old `Comments`
+text, `Hidden` false, `DefaultValue` `""` (a string), `Type` `String` and `Number` for `Term` (compared field by
+field, old method against the base class's; test
+`TemplateParameterAnnotations_AreTheTwelveParametersInTheirOldOrder_WithTheOldCommentsTypeDefaultAndHiddenFlag`).
+Before `Initialize` too. How the class had to be written to get there:
+
+- Every property is text with `Default = ""`. `Term` is text as well, shown as `Number` through
+  `[SettingOverride(nameof(Term), AnnotationType = "Number")]` on the class. That attribute is documented for a
+  setting inherited from a base class; it also works on a setting the class declares itself (observed).
+- A `Term` declared as a number does not work with an empty default: the binder then reads the default `""` as a
+  value, so a request **without** a term gets Warning `Product settings: Setting 'Term' must be a number (got '').
+  The value is ignored and the default is used.` every time, and with a strict binder is refused. Without
+  `Default = ""` the annotation's default is null, not `""`.
+
+**What `ProductConfigType` brings with it.** The documentation of the property says "Used only to generate
+annotations and docs". That is not so (the documentation of `EnrollContext.ProductSettings` and
+`BindProductSettings` says the opposite): once it is set the base class binds the product parameters to the class
+**when a template is validated and before every enrollment of every type**, and hands the result to the hook as
+`EnrollContext.ProductSettings`. Observed with probe classes:
+
+| What | What the base class does | With `CscGlobalProductConfig` |
+|---|---|---|
+| A parameter the class does not declare (a custom field, `PriorCertSN`) | Ignored by the binding; still in `ProductParameters` | No change |
+| A declared parameter that is absent, null parameters, a null value | The default; nothing logged | No change |
+| A value that does not fit its property (`Term` = `abc` or `1.5` on a number) | The binding follows the plugin's `LenientSettings` (not documented for product settings). Lenient, as this plugin is: Warning `Product settings: Setting 'Term' must be a number (got 'abc'). The value is ignored and the default is used.`; the request goes on and the hook still finds `abc` in `ProductParameters`. Strict: the template is refused with `CaBusinessException` `The product settings are not valid: Setting 'Term' must be a number (got 'abc').` and the enrollment is FAILED (11) with that text before any CA call (for `RenewOrReissue` also before the custom fields call) | Cannot happen: every property is text |
+| A parameter marked `Required` that is missing | Refused as in the strict case, lenient or not | Cannot happen: none is required |
+| The settings object | In `EnrollContext.ProductSettings` | Not read: the hooks take every value from `ProductParameters`, as `RequestManager` always did |
+| Log lines | None when every value binds | None |
+
+With `CscGlobalProductConfig` the result of product validation, the result of a new enrollment, the body sent to
+the CA and every log line were the same with and without `ProductConfigType`, with a lenient and with a strict
+binder, for: all twelve parameters and one more; no parameters; null parameters; `Term` = `abc`; `Term` = `""`; a
+null value; names in another case; an older product name; an unknown product id. So no enrollment and no template
+that passed before is refused for a parameter, and the enrollment behaviour of runs 5 and 6 is unchanged (tests
+`ValidateProductInfo_OfferedProduct_ReturnsWhateverTheParameters` and
+`EnrollNew_IsNotRefusedForAParameter_AndSendsTheTermAsItWasEntered`, eight cases each). No parameter value was
+found in any log line.
+
+**Found while probing, and in place since run 5 (not caused by this run):** the base class copies the product
+parameters into a dictionary that matches names without regard to case before it calls a hook or validates a
+product. Two consequences, neither recorded before (section 14, Proposed; Q61):
+
+- A parameter name in another case is now read: `applicant first name` = `Bob` fills `applicantFirstName` in the
+  order, where the plugin read names exactly and sent `""` (seen). By the same dictionary `applicant last name`
+  passes the gate of 6.8 and 6.9, `priorcertsn` is read as the prior serial number, and a custom field label
+  matches in any case (not run).
+- Two parameters whose names differ only in case fail the request: enrollment is FAILED (11)
+  `operation=enroll; step=check-product; code=ArgumentException; detail=An item with the same key has already been
+  added. Key: term`, logged at Error, with no CA call; product validation throws that `ArgumentException`. The
+  plugin's code read the Gateway's own dictionary and had no such failure.
+
+**Product validation.** The base class's `ValidateProductInfo` checks, in this order: a product id is there; it
+is one of `ProductIds`, compared without regard to case; the parameters bind to `ProductConfigType`; then it calls
+the hook. It does not look at the connection information it is passed, and it does not look at `Enabled` at all,
+neither in that argument nor in the settings of `Initialize`. It makes no call to the CA.
+
+The plugin's own check was the same lookup in the same 17 names, so the hook has nothing left to check
+(AGENTS.md: do not repeat what the base class does). It writes the Information line the plugin always wrote for a
+product it accepts and returns. Deleted from the plugin: the `public new ValidateProductInfo`; the binding of the
+connection information for `Enabled`, with its Warning for a malformed value; the check of `Enabled` with its
+Warning `… Skipping ValidateProductInfo.`; the lookup in `ProductIDs.productIds` and `legacyProductIdAliases`; the
+Error line `Cannot find product ID {id} in the list of supported CSC Global products`; the
+`ArgumentException("Cannot find {id}", "ProductId")`; the Debug entry and exit lines.
+
+| Outcome (6.3) | Before | Now | Same for the Gateway? |
+|---|---|---|---|
+| A product id the plugin offers: a current name, an older name, either in another case | Returns | Returns | Same |
+| The same, with any parameters: none, null, a term that is not a number, a null value, names the plugin does not declare | Returns (parameters were never read) | Returns | Same |
+| A product id the plugin does not offer | `ArgumentException` `Cannot find {id} (Parameter 'ProductId')`, `ParamName` `ProductId` | **`CaBusinessException`** `Unknown product '{id}'. Available products: {the 17 names, comma separated}.`, no inner exception | **Differs**: type and text. No switch: the base class refuses before the hook is called |
+| A product id with a blank before or after it | `ArgumentException` as above | `CaBusinessException` as above | **Differs**, as the row above |
+| A product id that differs from an offered one only by a character the invariant culture ignores (seen: a soft hyphen, a zero-width space) | Returns: the plugin compared with `InvariantCultureIgnoreCase` (an older name likewise) | **`CaBusinessException`** `Unknown product …` | **Differs**: refused where it validated. At enrollment such an id was sent to the CA as type `-1` (D19); since run 5 the base class checks the id there too (this form was not run at enrollment) |
+| `productInfo` null | `NullReferenceException` | **`CaBusinessException`** `A product id is required.` | **Differs** |
+| Product id null, empty or blank | `ArgumentException` `Cannot find {id} (Parameter 'ProductId')` | **`CaBusinessException`** `A product id is required.` | **Differs**: type and text |
+| Parameters null, or empty | Returns (not read) | Returns | Same |
+| Two parameters whose names differ only in case | Returns (not read) | **`ArgumentException`** `An item with the same key has already been added. Key: {name}`, logged at Error as a fault | **Differs** (the dictionary described above) |
+| CA disabled in the connection information passed (`Enabled` = `false`), a product the plugin offers | Warning, returns; nothing validated | Returns; validated | Same |
+| The same, a product the plugin does not offer, or a null `productInfo` | **Returns**: validation was skipped (test TP:1122) | **`CaBusinessException`** `Unknown product …` (or `A product id is required.`) | **Differs**: the base class does not skip product validation for a disabled CA; it validates as for an enabled one |
+| CA disabled at `Initialize`, enabled or absent in the connection information | Validated: only the argument counted | Validated | Same, but for the exception of an unknown product |
+| Before `Initialize` | Validated | Validated: product validation needs no configuration | Same, but for the exception of an unknown product |
+| The connection information argument: null, empty, complete, or with malformed values | **Used** for `Enabled` only (bound in exact case, leniently; null or malformed counted as enabled, a malformed value with a Warning) | **Ignored** altogether | Same result when it does not say `Enabled` = `false`; no Warning for a malformed value |
+| `enabled` = `false` under a name in another case, in the connection information | Ignored: validated | Ignored, with everything else in it | Same |
+| Cancellation | No token | The hook is handed a token; nothing uses it | Same |
+| Logging | Debug entry and exit; the binder's Warning for a malformed connection value; Warning when disabled; Information `Validated product ID '{id}' configured for AnyGateway`; Error `Cannot find product ID {id} in the list of supported CSC Global products` | Information `[validate-product:{id}] begin` and `end ({n} ms)`; Debug `step product-rules OK`; the same Information `Validated product ID '{id}' …` line, from the hook, with the id as the Gateway sent it; for a refusal Information `[validate-product:{id}] validate-product was refused: {text}` in place of the Error line; for the duplicate names Error `failed in step 'product-rules': …` with the exception and `end with failure` | Log only |
+
+**The base class's other checks.** It refuses an empty and an unknown product id (rows above; the plugin refused
+both as well, with another exception, except on a disabled CA). `ConstraintsFor` is not overridden and the base
+class's answers null (observed; not documented), so no lifetime range is checked in product validation or in
+enrollment: a `Term` or any other parameter with a value that is not a number, or a very large one, changed
+nothing. The key rule stays the plugin-wide `KeyPolicy` without a rule (6.18). Neither changes anything.
+
+Four test cases failed on the differences above and the run left them as they were. Decided 2026-12-03 (section
+14): the base class's exception for an unknown, empty or missing product id, and validation regardless of what the
+connection information says about `Enabled`. The four expectations were changed after that (section 11). The other
+differences are not decided.
+
+Not observed: anything against a real Gateway, in particular how it shows a `CaBusinessException` from product
+validation where it had an `ArgumentException`, whether it validates a template for a disabled CA, whether it
+passes a product id or parameter names in another case, and whether its dictionary can hold two names that differ
+only in case.
+
+**Stage M5, closing.** Every operation of `IAnyCAPlugin` now runs in the base class. What is still in the plugin
+class where the base class was expected to take over, and why:
+
+- `public new Initialize`: the two `ArgumentNullException` checks (the base class accepts null, Q32); a note of
+  which setting names the Gateway supplied, which `BindResult` does not give and D34 needs (Q31); and
+  `RequireConfig()`, so that a configuration that cannot be bound is thrown from `Initialize` as it always was.
+- `public new GetCAConnectorAnnotations`: the empty default of the two secrets (above, Q58). Because of these two
+  methods the class still names `IAnyCAPlugin` (Q29).
+- `Enabled`, `SyncFilterDays` and `RenewalWindowDays` as the plugin's own properties, set in `OnConfigured` with
+  the old log lines: `SyncFilterDays` keeps its earlier value when its name is absent or refused (D34), which the
+  bound settings cannot express; the tests read all three.
+- The one client, kept by the plugin and built at first use from the settings of `OnConfigured`, not built from
+  the settings each hook is handed (one client per configuration, section 14; a URL that cannot be used still
+  fails the operation and not `Initialize`).
+- The plugin's own flow named `Enroll` next to the base class's, because the step summary in `StatusMessage` and
+  `EnrollmentContext` is pinned as `Flow: Enroll` with the plugin's steps (Q14, Q48).
+- The reading of the stored id, the status mapping with `GatewayStatusCode`, the certificate decoding and the
+  refusals that are the plugin's own rules (`PriorCertSN` on a new enrollment, `Applicant Last Name`, no prior
+  serial number, no request id): plugin-specific, and not expected to move.
+
+Workarounds still in place after stage M5, each with the gap it stands in for:
+
+1. The `Initialize` wrapper and the `GetCAConnectorAnnotations` wrapper, and `IAnyCAPlugin` named on the class.
+2. The `AsyncLocal` bridge that carries the custom fields, the step summary and a refusal text from
+   `ResolveRenewOrReissueAsync` to `RenewAsync` or `ReissueAsync`; the decision hook is not an `async` method for
+   that reason; it relies on both hooks running in one asynchronous flow (Q55).
+3. The decision hook answering `Reissue` as a label for the two refusals of 6.7, which `ReissueAsync` then returns
+   (Q56); every fault in the decision reported as `step=resolve-kind`.
+4. `[EnumeratorCancellation]` left off the synchronization hook, which yields from a local function, so that the
+   list request gets the Gateway's own token (Q46).
+5. `RefuseARequestWithoutProductInformation`: the hook is not told that `productInfo` was null and tests for a
+   null product id with no parameters (Q51).
+6. The explicit `Renew` and `Reissue` told apart from a decided one by `EnrollContext.RequestedKind` and answered
+   FAILED `Unhandled enrollment type …` (Q52, Q57).
+7. A failure is thrown where the plugin returned FAILED from a revocation, because the hook returns nothing (Q39);
+   a 404 on a record read is thrown, not answered with null (Q37).
+8. The switches that keep old behaviour: `LenientSettings` and `CaseSensitiveSettings` true, `AppendEnrollSummary`
+   false, `GuardRevocations` false, `KeyPolicy` without a rule, `RevocationReasons` and `ConstraintsFor` not set,
+   `SyncContext.Since`, `PageSize`, `IsUnchangedAsync` and `EnrollContext.ProductSettings` not used; in
+   `CscGlobalConfig` eight shared settings removed and the overrides of `Enabled` and `SyncFilterDays`; in
+   `CscGlobalProductConfig` every parameter as optional text and `Term` shown as a number by an override.
+9. The adapters between the hooks and `RequestManager`, which still works with the Gateway's types
+   (`ProductInfoFrom`, `SanFrom`, `OutcomeFrom`, `AttachFlowSummary`), and `EnrollContext.CsrText` in place of the
+   parsed CSR (D25).
+10. `CscGlobalConfig.Bind` and `BoundConnection` are no longer called by the plugin since this run; only the M2
+    tests in `CscGlobalConfigTests` use them. They stay because removing them would remove those tests.
 
 ---
 
@@ -1473,6 +1667,42 @@ failing.
 Still not covered by a test that stays: a renewal or reissue with a mandatory custom field missing, a Gateway
 lookup that throws, the explicit types beyond "one call, no order", any log line, the real Gateway.
 
+Since stage M5, run 7 (`dotnet test -c Release --no-build` on 2026-12-03: **585 cases, 585 passed**; 561 before the
+run): no test was removed. The run itself changed no expectation and left four cases failing (581 passed). The two
+differences they showed were decided on 2026-12-03 (section 14; Q59 and Q60), and the four expectations were then
+changed, each to the base class's `CaBusinessException` with a message that starts
+`Unknown product 'Not A Real Product'. Available products: `; nothing else in them was changed.
+
+| Test (name before, where renamed) | Expected before | Expects now |
+|---|---|---|
+| `CSCGlobalCAPluginTests.ValidateProductInfo_UnknownProduct_Throws` | `ArgumentException` for `Not A Real Product` | `CaBusinessException` `Unknown product 'Not A Real Product'. Available products: …` |
+| `CSCGlobalCAPluginTests.ValidateProductInfo_NullConnectionInfo_UnknownProductIsStillRefused` (was `…_NullConnectionInfo_TreatsAsEnabled`) | `ArgumentException` for an unknown product with null connection information | The same `CaBusinessException`. The product is still validated; only the type and text differ. Renamed because the base class does not read the connection information at all |
+| `GatewayInterfaceTests.ValidateProductInfo_UnknownProduct_ThrowsTheBaseClassesCaBusinessException` (was `…_ThrowsArgumentException`) | `ArgumentException` whose message starts `Cannot find Not A Real Product` | The same `CaBusinessException` |
+| `CSCGlobalCAPluginTests.ValidateProductInfo_DisabledConnectionInfo_UnknownProductIsStillRefused` (was `…_DisabledConnector_SkipsValidationEvenForUnknownProduct`) | Returns: an unknown product is not validated when the connection information says `Enabled` = `false` | The same `CaBusinessException`: an unknown product is refused whatever the connection information says. That a product the plugin offers still validates with that connection information is covered by `GatewayInterfaceTests.ValidateProductInfo_OfferedProduct_Returns_AlsoInAnotherCase_WhateverTheConnectionInfo`, so no case was added |
+
+- Every other existing case passes as written, the M2 annotation cases
+  (`Annotations_AreTheSevenSettingsInTheirOldOrder_WithTheOldTypeDefaultAndHiddenFlag`,
+  `Annotations_EverySettingHasADescription`) and `GetProductIds_ReturnsCanonicalAndLegacyNames`,
+  `GetCAConnectorAnnotations_ContainsExpectedKeys`, `GetTemplateParameterAnnotations_ContainsExpectedKeys`,
+  `ProductIdsAndAnnotations_AreThePluginsOwn` and the three `ValidateProductInfo` cases for an offered product
+  among them.
+- Comments only were changed in `GatewayInterfaceTests`: the class summary and three headings that said which
+  operations were not yet moved. `Initialize_SetsWhatTheOperationsNotYetMovedRead` keeps its name, which is now
+  out of date.
+- 24 cases were added in `GatewayInterfaceTests`, through `IAnyCAPlugin`, each for something that did not change:
+  `GetProductIds_AreTheTenCurrentNamesThenTheSevenOlderOnes_InTheirOrder`;
+  `GetProductIds_AndBothAnnotations_AreAnsweredBeforeInitialize`;
+  `TemplateParameterAnnotations_AreTheTwelveParametersInTheirOldOrder_WithTheOldCommentsTypeDefaultAndHiddenFlag`;
+  `ConnectorAnnotations_ThroughTheGateway_StillShowAnEmptyDefaultForTheTwoSecrets`;
+  `ValidateProductInfo_OfferedProduct_ReturnsWhateverTheParameters` (eight);
+  `ValidateProductInfo_OfferedProduct_Returns_AlsoInAnotherCase_WhateverTheConnectionInfo` (four ids, each with
+  five forms of the connection information, on an enabled, a disabled and an uninitialized plugin);
+  `EnrollNew_IsNotRefusedForAParameter_AndSendsTheTermAsItWasEntered` (eight).
+
+Still not covered by a test that stays: `A product id is required.` for an empty or missing product id, a null
+`productInfo` in product validation, two parameter names that differ only in case, a parameter name in another case at enrollment, any log
+line, the real Gateway.
+
 ---
 
 ## 12. Defects and risks
@@ -1671,6 +1901,16 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | RenewOrReissue: a lookup of the decision fails for a request the base class would refuse (stage M5, run 6). Follows from the row above; not run | Since run 5: FAILED (11) with the base class's refusal (`The certificate request is not readable: …` and its siblings); nothing was looked up | FAILED (11) `operation=enroll; step=resolve-kind; code=…; detail=…`: the fault in the decision is met before the check, and is logged at Error where the refusal was logged at Information | Proposed | 2026-12-03 |
 | Log lines of renewal and reissue (stage M5, run 6). The plugin's flow lines `[Enroll:{id}] …` with the steps `SubmitGetCustomFields`, `FetchLiveCertForDecision`, `DetermineRenewOrReissue`, `SubmitRenewal` or `SubmitReissue`, the Debug `Prior cert sn` line, every Warning (no serial number, no request id, one click not available, the failed lookup, the unhandled type), the Trace lines `Renew uUId`, `Reissue uUId`, `Renewal Response`, `Reissue Response` and `RequestManager`'s own lines are unchanged | Debug entry and exit; Information `Starting Enroll for product {id}, enrollment type {type}`; Information `Renewal\|Reissue succeeded: {message}` or Error `Renewal\|Reissue failed: {message}` from the plugin class; Error `Enroll failed for product {id}: {flattened exception}` for an exception; Error `Error occurred getting single cert for CA request ID {id}: {message}` for a failed second read. From the base class, since run 5: Information `…treating the request as Reissue`, whatever was decided | Those five lines are gone. From the base class: Information `The Gateway left renew or reissue to the plugin; treating the request as Renew\|Reissue.`, now what was decided, written after the decision's steps (for the two refusals of 6.7 it says `Reissue`, a label); Debug `step SubmitRenewal OK` or `step SubmitReissue OK`; for an exception Error `[enroll:{id}] failed in step '{step}': {message}` with the exception and Information `end with failure`. The plugin's flow now begins in the decision hook and ends in the hook that follows: **when the base class refuses the request in between, `[Enroll:{id}] begin` has no `end` line** | Proposed | 2026-12-03 |
 | Toolkit behaviour **not** adopted in M5 run 6; the old behaviour is kept until decided | The decision is the plugin's rule as coded: order date plus one year against `RenewalWindowDays`, the fallbacks, D10, D11, D12. Both refusals of 6.7 are FAILED results with the step summary. The explicit `Renew` and `Reissue` order nothing (D15, FAILED since run 5). The certificate a renewal or reissue replaces is left alone. The step summary is the plugin's own flow | The toolkit would: offer `RenewalPolicy.Decide` for the rule (not used: the rule and its fallbacks are kept as they are); refuse a `Renew` or `Reissue` whose flag is taken out of `Capabilities` with its own message (the flags are left at their defaults, so nothing is refused for them); have the explicit types run the renewal and the reissue, since the same hooks are called for them (the hooks tell them apart by `EnrollContext.RequestedKind` and still order nothing, Q52); offer `RevokeReplacedCertificateAsync` after a renewal or reissue (not called); and offer its own flow for the summary | Proposed | 2026-12-03 |
+| Product ids and annotations (stage M5, run 7; section 6.20). **No difference**: recorded because the code that answers is no longer the plugin's | `GetProductIds`, `GetTemplateParameterAnnotations` and `GetCAConnectorAnnotations` were the plugin's own methods | The base class's `GetProductIds` from `ProductIds`: the same 17 names in the same order. The base class's `GetTemplateParameterAnnotations` from `CscGlobalProductConfig`: the same twelve names, order, comments, types, defaults and hidden flags. `GetCAConnectorAnnotations` is the base class's with the empty default of `ApiKey` and `BearerToken` put back by the plugin: the same seven annotations | Proposed (nothing changed) | 2026-12-03 |
+| Product validation: a product id the plugin does not offer (stage M5, run 7; section 6.20). Three test cases expected the old exception; they now expect the new one (section 11) | `ArgumentException` `Cannot find {id} (Parameter 'ProductId')`; Error line `Cannot find product ID {id} in the list of supported CSC Global products` | `CaBusinessException` `Unknown product '{id}'. Available products: {the 17 names}.`, no inner exception; Information `validate-product was refused: …`. The base class refuses before the hook is called and has no switch; keeping the old exception would mean keeping the plugin's own `ValidateProductInfo` | Decided 2026-12-03: the base class's exception and text are accepted (Q59) | 2026-12-03 |
+| Product validation: no product id (stage M5, run 7). The Gateway is not known to do this | `productInfo` null: `NullReferenceException`. Product id null, empty or blank: `ArgumentException` `Cannot find {id} (Parameter 'ProductId')` | `CaBusinessException` `A product id is required.` for each of them | Decided 2026-12-03: accepted, for a null `productInfo` and for a null, empty or blank product id (Q59). No test covers it | 2026-12-03 |
+| Product validation when the connection information says the CA is disabled (stage M5, run 7; baseline 6.3). One test case expected the old return; it now expects the refusal (section 11) | `Enabled` = `false` in the connection information passed: Warning, return, **nothing validated**, also for a product the plugin does not offer and for a null `productInfo`. The setting of `Initialize` was not looked at | The base class validates the product whatever `Enabled` says, in the argument or at `Initialize`: a product the plugin offers still returns; one it does not offer is refused as in the two rows above. No switch | Decided 2026-12-03: accepted. Product validation is no longer skipped when the connection information says `Enabled` = `false`; a product the plugin does not offer is refused regardless, with the exception of the two rows above (Q60) | 2026-12-03 |
+| Product validation: the connection information argument (stage M5, run 7) | Bound leniently, in exact case, for `Enabled` only; a malformed value gave the binder's Warning (the stage M2 row above) and counted as enabled | Not read at all: no Warning for a malformed value. No difference in the result but for the row above | Proposed | 2026-12-03 |
+| Product validation: how a product id is compared with the offered names (stage M5, run 7) | By the rules of the invariant culture, without regard to case: an id that differs from an offered name only by a character those rules ignore validated (seen: a soft hyphen, a zero-width space) | Character by character, without regard to case: such an id is refused with `Unknown product …`. An id in another case still validates. (At enrollment such an id used to be sent as type `-1`, D19; since run 5 the base class checks the id there too. This form was not run at enrollment) | Proposed | 2026-12-03 |
+| Product parameters whose names differ only in case, in product validation (stage M5, run 7) and in enrollment (**in place since run 5**, found in run 7). Whether the Gateway's dictionary can hold such a pair is not known | Product validation did not read the parameters and returned. Enrollment read the Gateway's dictionary as it was and placed the order | The base class copies the parameters into a dictionary that matches names without regard to case, and the copy fails: product validation throws `ArgumentException` `An item with the same key has already been added. Key: {name}`, logged at Error; enrollment is FAILED (11) `operation=enroll; step=check-product; code=ArgumentException; detail=An item with the same key has already been added. Key: {name}`, no CA call. No switch | Proposed | 2026-12-03 |
+| Enrollment: a parameter name in another case (**in place since run 5**, found in run 7; section 6.20). Rule 1 is kept: every name that bound still binds | Names were read exactly as declared: `applicant first name` was an unknown parameter and the field was sent as `""` | The hooks are handed the case-insensitive copy, so `applicant first name` fills the field (seen for a new enrollment). By the same copy `applicant last name` opens the renewal and reissue gate (D38), `priorcertsn` is read as the prior serial number and a custom field label matches in any case (not run). The documentation says the parameters are handed on "exactly as the Gateway sent them". No switch | Proposed. Not accepted (owner, 2026-12-03, Q61). Plan: the next toolkit version matches product parameter names in exact case when `CaseSensitiveSettings` is on, which this plugin has on; until the plugin is on that version the difference stays and no test is changed for it | 2026-12-03 |
+| Log lines of product validation (stage M5, run 7). Information `Validated product ID '{id}' configured for AnyGateway` is unchanged | Debug entry and exit lines; Warning `The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping ValidateProductInfo.`; Error `Cannot find product ID {id} in the list of supported CSC Global products` | Information `[validate-product:{id}] begin` and `end ({n} ms)`; Debug `step product-rules OK`; for a refusal Information `[validate-product:{id}] validate-product was refused: {text}`, where there was an Error line; no line for a disabled CA. Two new Information lines for every template validated | Proposed | 2026-12-03 |
+| Toolkit behaviour **not** adopted in M5 run 7; the old behaviour is kept until decided | `ApiKey` and `BearerToken` are annotated with the default `""`. No template parameter is typed, required or checked: any text is accepted for each and sent to the CA as entered, `Term` included. No lifetime range. The hooks read the parameters by name | The toolkit would: show no default (null) for a secret, kept as `""` by the plugin's `GetCAConnectorAnnotations` around the base class's (Q58); bind the template parameters to typed properties and refuse a template or an enrollment whose value does not fit (`The product settings are not valid: Setting 'Term' must be a number (got 'abc').`), or with the plugin's lenient binder log a Warning and go on, and refuse a missing parameter marked `Required` (not used: every property of `CscGlobalProductConfig` is optional text, Q62); check a lifetime parameter against a range from `ConstraintsFor` (not overridden; the base class's answers null); hand the hooks the typed `EnrollContext.ProductSettings` (not read) | Proposed. For the secrets' default (owner, 2026-12-03, Q58): `""` stays for now and the `public new GetCAConnectorAnnotations` wrapper stays until the toolkit honours an annotation default on a secret, planned for the next toolkit version | 2026-12-03 |
 
 ---
 
@@ -1706,7 +1946,7 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q26 | Should a status word in another case, or with blanks around it, be accepted as the toolkit's `StatusMap` does (D29, Q10)? Until decided the plugin refuses it as before. |
 | Q27 | From stage M5 the base class works with `CertStatus`, which has one pending state. Must get single record keep reporting INITIALIZED (20) for `Initial` and INPROCESS (30) for `Pending`, and does the toolkit's Gateway package offer a way to? Toolkit 0.1.0-preview.8 documents `GatewayStatusCode` on `CaCertificateRecord` and `EnrollOutcome` for this; not used before stage M5. |
 | Q28 | Toolkit 0.1.0-preview.8: a `CERTIFICATE` block with nothing in it makes `CertificateChain.Parse` and `TryParse` throw `CryptographicException`, with and without `skipUnreadableBlocks`, and `PemHelpers.SplitCertificates` returns it as a certificate. The documentation says `CaPluginException` only, false from `TryParse`, and that an unreadable block is skipped. Is that to be corrected in the toolkit? Until then the plugin keeps one catch and one per-block test for it (section 6.13). **Resolved 2026-12-03: corrected in toolkit 0.1.0-preview.9 (`CaPluginException` from `Parse` and `SplitCertificates`, false from `TryParse`, the block left out when skipping is on; measured, section 6.13). The catch and the per-block test are deleted.** |
-| Q29 | Stage M5: `CAPluginBase` implements every `IAnyCAPlugin` member and none can be overridden, so while operations are moved one at a time the plugin hides the ones not yet moved and names `IAnyCAPlugin` again. Is that the intended way to move a plugin in steps? It ends when the last operation has moved. |
+| Q29 | Stage M5: `CAPluginBase` implements every `IAnyCAPlugin` member and none can be overridden, so while operations are moved one at a time the plugin hides the ones not yet moved and names `IAnyCAPlugin` again. Is that the intended way to move a plugin in steps? It ends when the last operation has moved. **After stage M5, run 7 (2026-12-03) the last operation has moved and two methods are still hidden: `Initialize` (Q31, Q32) and `GetCAConnectorAnnotations` (Q58). The class names `IAnyCAPlugin` until both are gone.** |
 | Q30 | Stage M5: the base class binds setting names without regard to case and offers no `CaseSensitiveKeys`. Is that accepted for this plugin from now on (section 14), or does the toolkit need the switch? **Answered 2026-12-03: not accepted; toolkit 0.1.0-preview.9 has the switch (`CaseSensitiveSettings`) and the plugin uses it. The base class reads names in exact case for every operation; the rows of section 14 that existed only for this are marked no longer a change.** |
 | Q31 | Stage M5: the base class's `Initialize` calls no hook and does not expose which values the binder refused or which were supplied. D34 (`SyncFilterDays` keeps its earlier value) therefore needs the plugin's own second binding. When synchronize moves: keep D34 that way, or let a malformed or missing value mean 0 (5 days)? **Resolved in part 2026-12-03: toolkit 0.1.0-preview.9 calls `OnBound` with the binder's result and `OnConfigured` with the settings, and the second binding is gone (section 6.14). `BindResult` gives the refused values but not which names were supplied, so the plugin's `Initialize` still notes the supplied names for D34. Still open: whether D34 is to be kept.** |
 | Q32 | Stage M5: the base class's `Initialize` accepts a null config provider and a null certificate reader. The plugin still throws `ArgumentNullException` first. Keep that? (Unchanged with toolkit 0.1.0-preview.9: the base class offers no place for the two checks, so they are what keeps the plugin's own `Initialize` in front of the base class's, section 6.14.) |
@@ -1735,3 +1975,9 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q55 | Stage M5, run 6: the decision hook is handed no request context and nothing it finds can be passed to `RenewAsync` or `ReissueAsync`. The plugin carries the custom fields and its step summary from one hook to the other in an `AsyncLocal`, which relies on the base class calling both in one asynchronous flow (not documented; guarded by two tests, and a hook that finds no decision fails the request without ordering). Is that flow guaranteed, or should the toolkit give the decision hook the `EnrollContext` or a place for its findings? |
 | Q56 | Stage M5, run 6: the decision hook can only answer `Renew` or `Reissue` or throw, and has no flow to name a step in. So the two refusals of 6.7 are answered `Reissue` as a label and returned by `ReissueAsync` (the base class logs `treating the request as Reissue` for them), and every fault in the decision is reported as `step=resolve-kind`, not as the call that failed. Accepted? |
 | Q57 | Stage M5, run 6: `RenewAsync` and `ReissueAsync` are also called for the Gateway's explicit `Renew` and `Reissue`, which still order nothing and return FAILED `Unhandled enrollment type …` after the custom fields call (Q52). Should an explicit `Renew` now run the renewal and an explicit `Reissue` the reissue, and if so with which of the decision's lookups and refusals? |
+| Q58 | Stage M5, run 7: the base class gives a secret no annotation default (null) and no attribute changes that; the plugin has always given `""` for `ApiKey` and `BearerToken`, and an M2 test pins it. The plugin therefore still hides `GetCAConnectorAnnotations` with four lines around the base class's. Does the Gateway treat a null default as it treats `""`? If null is accepted the method goes, the test's expectation changes, and only `Initialize` keeps `IAnyCAPlugin` on the class; otherwise the toolkit needs a way to show an empty default for a secret. **Answered 2026-12-03: the default stays `""` for now. The wrapper stays until the toolkit honours an annotation default on a secret, which is planned for the next toolkit version; the row in section 14 stays as it is. Whether the Gateway treats null as `""` was not checked.** |
+| Q59 | Stage M5, run 7: product validation refuses a product id the plugin does not offer with `CaBusinessException` `Unknown product '{id}'. Available products: …` where the plugin threw `ArgumentException` `Cannot find {id}`, and a missing product id (or a null `productInfo`) with `CaBusinessException` `A product id is required.` where there was `ArgumentException` or `NullReferenceException`. The base class refuses before the hook and has no switch. Three test cases expect `ArgumentException` and are left failing. Accept the base class's exception (then those expectations change), or must the old one be kept, which means the plugin's own `ValidateProductInfo` again? Does the Gateway show the two differently when a template is saved? **Answered 2026-12-03: the base class's `CaBusinessException` is accepted for an unknown, an empty and a missing product id and for a null `productInfo` (section 14, Decided). The three test cases now expect it and that the message names the product id (section 11). How the Gateway shows the two was not checked.** |
+| Q60 | Stage M5, run 7: the base class validates a product whatever `Enabled` says and does not read the connection information it is passed, so a template for a product the plugin does not offer is refused on a disabled CA, where the plugin skipped validation (`ValidateProductInfo_DisabledConnector_SkipsValidationEvenForUnknownProduct`, left failing). A template for an offered product is still saved. Is that covered by the decision of Q40, and is the test to expect the exception of Q59? **Answered 2026-12-03: accepted (section 14, Decided). An unknown product is refused whatever the connection information says about `Enabled`; the test, renamed `ValidateProductInfo_DisabledConnectionInfo_UnknownProductIsStillRefused`, now expects the exception of Q59.** |
+| Q61 | Stage M5, found in run 7, in place since run 5: the base class hands the hooks, and validates, a copy of the product parameters that matches names without regard to case. A parameter name in another case is now read at enrollment (`applicant first name`, and by the same copy `applicant last name`, `priorcertsn`, custom field labels), and two names that differ only in case fail the enrollment and the product validation with `ArgumentException` `An item with the same key has already been added.` Accepted? Can the Gateway send such names? The toolkit's documentation says the parameters reach the hook "exactly as the Gateway sent them". **Answered 2026-12-03: not accepted. The toolkit will match product parameter names in exact case when `CaseSensitiveSettings` is on, in the next toolkit version; until the plugin is on it the rows in section 14 stay Proposed and no test is changed. Whether the Gateway can send such names was not checked.** |
+| Q62 | Stage M5, run 7: `CscGlobalProductConfig` declares every template parameter as optional text, so that the base class's binding can never refuse a template or an enrollment and `Term` is still sent as entered. Should `Term` become a number, or any parameter required? Either would refuse (or, with the lenient binder, warn about) values that are accepted today, and a number cannot have the empty default the annotation has always shown. |
+| Q63 | Stage M5, run 7: the base class compares a product id with the offered names character by character without regard to case; the plugin's product validation used the invariant culture's rules, under which an id with an ignorable character (soft hyphen, zero-width space) matched. Accepted? No stored template is known to hold such an id. |

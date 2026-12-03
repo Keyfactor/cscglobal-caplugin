@@ -18,11 +18,13 @@ namespace CscGlobalCAPluginTests;
 
 /// <summary>
 ///     The plugin as the Gateway calls it, through <see cref="IAnyCAPlugin" />, since the class derives from the
-///     toolkit's base class (stage M5). Connection validation, ping, get single record, revoke, synchronize and
-///     enrollment (new, renewal, reissue and the decision between the last two) run in the base class and its hooks.
-///     Every other operation must still reach the plugin's own method and not the base class's, which the
-///     other tests cannot show: they call the plugin class directly. Every expectation is what the plugin did
-///     before stage M5 (docs/migration-baseline.md, section 6), or a change section 14 records as Decided.
+///     toolkit's base class (stage M5). Every operation runs in the base class and its hooks: connection
+///     validation, ping, get single record, revoke, synchronize, enrollment (new, renewal, reissue and the decision
+///     between the last two), product validation, the product ids and the template parameters. Two methods of the
+///     plugin still hide the base class's, Initialize and GetCAConnectorAnnotations, and the Gateway must reach
+///     those and not the base class's, which the other tests cannot show: they call the plugin class directly.
+///     Every expectation is what the plugin did before stage M5 (docs/migration-baseline.md, section 6), or a
+///     change section 14 records as Decided.
 /// </summary>
 public class GatewayInterfaceTests
 {
@@ -55,7 +57,7 @@ public class GatewayInterfaceTests
     }
 
     // ---------------------------------------------------------------------
-    // Moved in this run: initialize, connection validation, ping
+    // Moved in stage M5, run 1: initialize, connection validation, ping
     // ---------------------------------------------------------------------
 
     [Fact]
@@ -126,7 +128,8 @@ public class GatewayInterfaceTests
     }
 
     // ---------------------------------------------------------------------
-    // Not yet moved: the Gateway must still reach the plugin's own methods
+    // Through the interface: the product ids, the annotations and product validation (moved in stage M5, run 7;
+    // more of them at the end of the file), and what the base class does before the hooks of runs 2, 3 and 5
     // ---------------------------------------------------------------------
 
     [Fact]
@@ -142,12 +145,13 @@ public class GatewayInterfaceTests
     }
 
     [Fact]
-    public async Task ValidateProductInfo_UnknownProduct_ThrowsArgumentException()
+    public async Task ValidateProductInfo_UnknownProduct_ThrowsTheBaseClassesCaBusinessException()
     {
+        // Decided 2026-12-03: the base class's refusal is accepted in place of the plugin's ArgumentException.
         var plugin = MakePlugin();
-        var thrown = await Assert.ThrowsAsync<ArgumentException>(() => plugin.ValidateProductInfo(
+        var thrown = await Assert.ThrowsAsync<CaBusinessException>(() => plugin.ValidateProductInfo(
             new EnrollmentProductInfo { ProductID = "Not A Real Product" }, ConnectionData()));
-        Assert.StartsWith("Cannot find Not A Real Product", thrown.Message);
+        Assert.StartsWith("Unknown product 'Not A Real Product'. Available products: ", thrown.Message);
     }
 
     [Fact]
@@ -393,7 +397,7 @@ public class GatewayInterfaceTests
 
     // ---------------------------------------------------------------------
     // Moved in stage M5, run 5: new enrollment. Enroll is the base class's method for every enrollment type;
-    // renewal, reissue and the decision between them still run the plugin's own code behind its hooks.
+    // renewal, reissue and the decision between them were moved in run 6 (further down).
     //
     // The base class reads the CSR and checks its signature before a hook runs, so these cases send a real one,
     // as one line of base64: the form the plugin has always been written for (baseline D25, Q8).
@@ -1030,6 +1034,173 @@ public class GatewayInterfaceTests
             RequestFormat.PKCS10, type);
 
         client.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyNoOtherCalls();
+    }
+
+    // ---------------------------------------------------------------------
+    // Moved in stage M5, run 7: the product ids (ProductIds), the template parameters (ProductConfigType) and
+    // product validation (ValidateProductAsync) are the base class's. The connection settings are the base
+    // class's too, but for the empty default of the two secrets, which the plugin puts back.
+    //
+    // These cases pin what did not change. What did change, for a product id the plugin does not offer, is in
+    // docs/migration-baseline.md, section 6.20.
+    // ---------------------------------------------------------------------
+
+    [Fact]
+    public void GetProductIds_AreTheTenCurrentNamesThenTheSevenOlderOnes_InTheirOrder()
+    {
+        Assert.Equal(new[]
+        {
+            "CSC TrustedSecure OV",
+            "CSC TrustedSecure OV Wildcard",
+            "CSC TrustedSecure OV, Multiple Names",
+            "CSC TrustedSecure EV",
+            "CSC TrustedSecure DV",
+            "CSC TrustedSecure DV Wildcard",
+            "CSC TrustedSecure DV, Multiple Names",
+            "CSC TrustedSecure EV, Multiple Names",
+            "CSC TrustedSecure OV Wildcard, Multiple Names",
+            "CSC TrustedSecure DV Wildcard, Multiple Names",
+            "CSC TrustedSecure Premium Certificate",
+            "CSC TrustedSecure Premium Wildcard Certificate",
+            "CSC TrustedSecure UC Certificate",
+            "CSC TrustedSecure EV Certificate",
+            "CSC TrustedSecure Domain Validated SSL",
+            "CSC Trusted Secure Domain Validated Wildcard SSL",
+            "CSC Trusted Secure Domain Validated UC Certificate"
+        }, MakePlugin().GetProductIds());
+    }
+
+    [Fact]
+    public void GetProductIds_AndBothAnnotations_AreAnsweredBeforeInitialize()
+    {
+        IAnyCAPlugin plugin = new CSCGlobalCAPlugin();
+        Assert.Equal(17, plugin.GetProductIds().Count);
+        Assert.Equal(7, plugin.GetCAConnectorAnnotations().Count);
+        Assert.Equal(12, plugin.GetTemplateParameterAnnotations().Count);
+    }
+
+    [Fact]
+    public void TemplateParameterAnnotations_AreTheTwelveParametersInTheirOldOrder_WithTheOldCommentsTypeDefaultAndHiddenFlag()
+    {
+        // Name, comments, type, default and hidden flag as the plugin's own method listed them (baseline section 3).
+        var expected = new (string, string, string, object, bool)[]
+        {
+            ("Term", "OPTIONAL: Certificate term (e.g. 12 or 24 months)", "Number", "", false),
+            ("Applicant First Name", "OPTIONAL: Applicant First Name", "String", "", false),
+            ("Applicant Last Name", "OPTIONAL: Applicant Last Name", "String", "", false),
+            ("Applicant Email Address", "OPTIONAL: Applicant Email Address", "String", "", false),
+            ("Applicant Phone", "OPTIONAL: Applicant Phone (+nn.nnnnnnnn)", "String", "", false),
+            ("Domain Control Validation Method", "OPTIONAL: Domain Control Validation Method (e.g. EMAIL)", "String", "", false),
+            ("Organization Contact", "OPTIONAL: Organization Contact (selected from CSC configuration)", "String", "", false),
+            ("Business Unit", "OPTIONAL: Business Unit (selected from CSC configuration)", "String", "", false),
+            ("Notification Email(s) Comma Separated", "OPTIONAL: Notification Email(s), comma separated", "String", "", false),
+            ("CN DCV Email", "OPTIONAL: CN DCV Email (e.g. admin@yourdomain.com)", "String", "", false),
+            ("Organization Country", "OPTIONAL: Organization Country", "String", "", false),
+            ("Addtl Sans Comma Separated DCV Emails", "OPTIONAL: Additional SANs DCV Emails, comma separated", "String", "", false)
+        };
+
+        var actual = MakePlugin().GetTemplateParameterAnnotations()
+            .Select(a => (a.Key, a.Value.Comments, a.Value.Type, a.Value.DefaultValue, a.Value.Hidden)).ToArray();
+
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void ConnectorAnnotations_ThroughTheGateway_StillShowAnEmptyDefaultForTheTwoSecrets()
+    {
+        // The base class gives a secret no default (null). The Gateway has always been given "".
+        var annotations = MakePlugin().GetCAConnectorAnnotations();
+
+        Assert.Equal(CscGlobalConfig.OfferedSettings, annotations.Keys);
+        Assert.Equal("", annotations[Constants.CscGlobalApiKey].DefaultValue);
+        Assert.Equal("", annotations[Constants.BearerToken].DefaultValue);
+        Assert.All(annotations.Values, a => Assert.NotNull(a.DefaultValue));
+    }
+
+    public static TheoryData<string, Dictionary<string, string>?> ParametersThePluginNeverRefused() => new()
+    {
+        { "none", new Dictionary<string, string>() },
+        { "null", null },
+        { "a term that is a number", new Dictionary<string, string> { ["Term"] = "12" } },
+        { "a term that is not a number", new Dictionary<string, string> { ["Term"] = "twelve" } },
+        { "a term with a fraction", new Dictionary<string, string> { ["Term"] = "1.5" } },
+        { "an empty term", new Dictionary<string, string> { ["Term"] = "" } },
+        { "a null value", new Dictionary<string, string> { ["Applicant First Name"] = null! } },
+        {
+            "names the plugin does not declare",
+            new Dictionary<string, string> { ["Cost Center"] = "42", ["Some Custom Field"] = "x" }
+        }
+    };
+
+    [Theory]
+    [MemberData(nameof(ParametersThePluginNeverRefused))]
+    public async Task ValidateProductInfo_OfferedProduct_ReturnsWhateverTheParameters(string what,
+        Dictionary<string, string>? parameters)
+    {
+        // The parameters are bound to the product settings class since run 7. Each is optional text, so a template
+        // is still saved with any of these. The strict mock fails the test on any call to the CA.
+        Assert.NotNull(what);
+        var plugin = MakePlugin();
+        await plugin.ValidateProductInfo(
+            new EnrollmentProductInfo { ProductID = "CSC TrustedSecure OV", ProductParameters = parameters! },
+            ConnectionData());
+    }
+
+    [Theory]
+    [InlineData("CSC TrustedSecure EV, Multiple Names")]
+    [InlineData("csc trustedsecure ev, multiple names")]
+    [InlineData("CSC Trusted Secure Domain Validated UC Certificate")]
+    [InlineData("CSC TRUSTED SECURE DOMAIN VALIDATED UC CERTIFICATE")]
+    public async Task ValidateProductInfo_OfferedProduct_Returns_AlsoInAnotherCase_WhateverTheConnectionInfo(string id)
+    {
+        var product = new EnrollmentProductInfo { ProductID = id, ProductParameters = new() };
+        var connectionInfos = new[]
+        {
+            null,
+            new Dictionary<string, object>(),
+            ConnectionData(),
+            ConnectionData("false"),
+            new Dictionary<string, object> { [Constants.Enabled] = "not-a-bool", [Constants.SyncFilterDays] = "-3" }
+        };
+
+        foreach (var connectionInfo in connectionInfos)
+        {
+            await MakePlugin().ValidateProductInfo(product, connectionInfo!);
+            await MakePlugin(enabled: "false").ValidateProductInfo(product, connectionInfo!);
+            await ((IAnyCAPlugin)new CSCGlobalCAPlugin()).ValidateProductInfo(product, connectionInfo!);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(ParametersThePluginNeverRefused))]
+    public async Task EnrollNew_IsNotRefusedForAParameter_AndSendsTheTermAsItWasEntered(string what,
+        Dictionary<string, string>? parameters)
+    {
+        // The base class binds the parameters to the product settings class before the hook runs. The order is
+        // still placed, and the term reaches the CA as the text that was entered, a number or not.
+        Assert.NotNull(what);
+        var client = ClientWithCustomFields();
+        RegistrationRequest? sent = null;
+        client.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<RegistrationRequest, CancellationToken>((request, _) => sent = request)
+            .ReturnsAsync(new RegistrationResponse
+            {
+                Result = new Result { CommonName = "new.example.com", Status = new Status { Uuid = "uuid-new" } }
+            });
+        var expectedTerm = parameters != null && parameters.TryGetValue("Term", out var term) ? term : "";
+
+        var result = await MakePlugin(client).Enroll(Csr, TestCsr.Subject, new Dictionary<string, string[]>(),
+            new EnrollmentProductInfo { ProductID = "CSC TrustedSecure OV", ProductParameters = parameters! },
+            RequestFormat.PKCS10, EnrollmentType.New);
+
+        Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result.Status);
+        Assert.Equal("Order Successfully Created With Order Number new.example.com", result.StatusMessage);
+        Assert.NotNull(sent);
+        Assert.Equal(expectedTerm, sent!.Term);
+        client.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()),
+            Times.Once);
         client.VerifyNoOtherCalls();
     }
 }

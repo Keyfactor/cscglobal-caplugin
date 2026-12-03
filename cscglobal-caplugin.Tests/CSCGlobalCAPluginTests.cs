@@ -1281,8 +1281,10 @@ public class CSCGlobalCAPluginTests
     public async Task ValidateProductInfo_UnknownProduct_Throws()
     {
         var plugin = MakePlugin();
-        await Assert.ThrowsAsync<ArgumentException>(() =>
+        // Decided 2026-12-03: the base class's refusal is accepted in place of the plugin's ArgumentException.
+        var thrown = await Assert.ThrowsAsync<Keyfactor.CAPlugin.Toolkit.Abstractions.CaBusinessException>(() =>
             plugin.ValidateProductInfo(ProductInfo("Not A Real Product"), new Dictionary<string, object>()));
+        Assert.StartsWith("Unknown product 'Not A Real Product'. Available products: ", thrown.Message);
     }
 
     [Fact]
@@ -1293,22 +1295,25 @@ public class CSCGlobalCAPluginTests
     }
 
     [Fact]
-    public async Task ValidateProductInfo_DisabledConnector_SkipsValidationEvenForUnknownProduct()
+    public async Task ValidateProductInfo_DisabledConnectionInfo_UnknownProductIsStillRefused()
     {
         var plugin = MakePlugin();
         var connectionInfo = new Dictionary<string, object> { [Constants.Enabled] = "false" };
 
-        // Should not throw even though the product is unknown - Enabled=false short-circuits
-        // validation entirely (pre-configuration workflow).
-        await plugin.ValidateProductInfo(ProductInfo("Not A Real Product"), connectionInfo);
+        // Decided 2026-12-03: Enabled=false in the connection information no longer skips validation.
+        // The base class refuses an unknown product whatever the connection information says.
+        var thrown = await Assert.ThrowsAsync<Keyfactor.CAPlugin.Toolkit.Abstractions.CaBusinessException>(() =>
+            plugin.ValidateProductInfo(ProductInfo("Not A Real Product"), connectionInfo));
+        Assert.StartsWith("Unknown product 'Not A Real Product'. Available products: ", thrown.Message);
     }
 
     [Fact]
-    public async Task ValidateProductInfo_NullConnectionInfo_TreatsAsEnabled()
+    public async Task ValidateProductInfo_NullConnectionInfo_UnknownProductIsStillRefused()
     {
         var plugin = MakePlugin();
-        await Assert.ThrowsAsync<ArgumentException>(() =>
+        var thrown = await Assert.ThrowsAsync<Keyfactor.CAPlugin.Toolkit.Abstractions.CaBusinessException>(() =>
             plugin.ValidateProductInfo(ProductInfo("Not A Real Product"), null!));
+        Assert.StartsWith("Unknown product 'Not A Real Product'. Available products: ", thrown.Message);
     }
 
     // ---------------------------------------------------------------------

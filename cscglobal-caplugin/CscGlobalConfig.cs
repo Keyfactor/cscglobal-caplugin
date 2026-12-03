@@ -81,12 +81,6 @@ public sealed class CscGlobalConfig : PluginConfigBase
     public int RenewalWindowDays { get; set; } = 30;
 
     /// <summary>
-    ///     The annotations for <c>GetCAConnectorAnnotations</c>, as the toolkit builds them from the attributes above.
-    /// </summary>
-    internal static IReadOnlyList<ConfigAnnotation> ConnectorAnnotations() =>
-        SettingSchema.Annotations(typeof(CscGlobalConfig));
-
-    /// <summary>
     ///     Binds the Gateway's connection data with the toolkit's lenient binder: a value of the wrong kind or outside
     ///     its range is reported at Warning, the setting takes its default, and the plugin still loads. Names bind
     ///     only in their exact case, as the plugin has always looked them up.

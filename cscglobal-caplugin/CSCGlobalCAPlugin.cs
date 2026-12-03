@@ -19,25 +19,24 @@ using Keyfactor.CAPlugin.Toolkit.Sync;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
-using Keyfactor.Logging;
 using Keyfactor.PKI.Enums.EJBCA;
 using Microsoft.Extensions.Logging;
 
 namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
 /// <summary>
-///     The CSC Global plugin on the toolkit's <see cref="CAPluginBase{TConfig}" />. Stage M5 moves it one operation
-///     at a time: connection validation, ping, get single record, revoke, synchronize and enrollment (new, renewal,
-///     reissue and the decision between the last two) run in the base class and reach the hooks
-///     <see cref="ValidateAsync" />, <see cref="PingAsync" />, <see cref="GetRecordAsync" />,
-///     <see cref="RevokeAsync" />, <see cref="ListCertificatesAsync" />, <see cref="EnrollNewAsync" />,
-///     <see cref="ResolveRenewOrReissueAsync" />, <see cref="RenewAsync" /> and <see cref="ReissueAsync" />. Every
-///     other operation is still the plugin's own code, marked "moved in a later M5 run".
+///     The CSC Global plugin on the toolkit's <see cref="CAPluginBase{TConfig}" /> (stage M5). Every operation
+///     runs in the base class and reaches a hook here: <see cref="ValidateAsync" />, <see cref="PingAsync" />,
+///     <see cref="GetRecordAsync" />, <see cref="RevokeAsync" />, <see cref="ListCertificatesAsync" />,
+///     <see cref="EnrollNewAsync" />, <see cref="ResolveRenewOrReissueAsync" />, <see cref="RenewAsync" />,
+///     <see cref="ReissueAsync" /> and <see cref="ValidateProductAsync" />. The product ids and the template
+///     parameters are the base class's, from <see cref="ProductIds" /> and <see cref="ProductConfigType" />.
 /// </summary>
 /// <remarks>
 ///     The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
-///     Naming the interface again here makes the Gateway call the plugin's own method for an operation not yet
-///     moved, in place of the base class's.
+///     Two are still hidden by a method of the plugin, each for something the base class has no place for:
+///     <see cref="Initialize" /> and <see cref="GetCAConnectorAnnotations" />. Naming the interface again here
+///     makes the Gateway call those two in place of the base class's.
 /// </remarks>
 public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
 {
@@ -205,8 +204,8 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     /// <remarks>
     ///     The CA is asked through the plugin's one client, which is built from the settings the base class bound at
     ///     <see cref="Initialize" /> (see <see cref="OnConfigured" />). They are the settings in
-    ///     <paramref name="config" />; going through the one client keeps one client per configuration, also for the
-    ///     operations not yet moved.
+    ///     <paramref name="config" />; going through the one client keeps one client per configuration, for every
+    ///     operation.
     /// </remarks>
     protected override async Task<CaCertificateRecord?> GetRecordAsync(CscGlobalConfig config, string id,
         CancellationToken ct)
@@ -889,172 +888,66 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     /// </summary>
     protected override Task ValidateAsync(CscGlobalConfig config, CancellationToken ct) => Task.CompletedTask;
 
-    // moved in a later M5 run
-    public new async Task ValidateProductInfo(EnrollmentProductInfo productInfo,
-        Dictionary<string, object> connectionInfo)
+    /// <summary>
+    ///     Product validation: the base class's <c>ValidateProductInfo</c> calls this hook when the Gateway saves a
+    ///     template, after it has checked that the product id is one of <see cref="ProductIds" /> (without regard
+    ///     to case) and that the parameters bind to <see cref="ProductConfigType" />.
+    /// </summary>
+    /// <remarks>
+    ///     The plugin's own check was that same lookup, in the ten current names and the seven older ones, and it
+    ///     has never checked a parameter, so nothing is left to check here. The hook only writes the line the plugin
+    ///     has always written for a product it accepts. A product id that is not offered never reaches it: the base
+    ///     class refuses it first, with its own exception and text.
+    /// </remarks>
+    protected override Task ValidateProductAsync(string productId, IReadOnlyDictionary<string, string> parameters,
+        CancellationToken ct)
     {
-        Logger.MethodEntry(LogLevel.Debug);
-
-        // Honor the Enabled flag from the incoming connectionInfo. If the CA is disabled, skip
-        // validation so a template can be saved on a disabled CA (pre-configuration workflow).
-        var incomingEnabled = CscGlobalConfig.Bind(connectionInfo, Logger).Config.Enabled;
-
-        if (!incomingEnabled)
-        {
-            Logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping ValidateProductInfo.");
-            Logger.MethodExit(LogLevel.Debug);
-            return;
-        }
-
-        var certType = ProductIDs.productIds.Find(x =>
-            x.Equals(productInfo.ProductID, StringComparison.InvariantCultureIgnoreCase));
-
-        var isLegacyProductId = certType == null && productInfo.ProductID != null &&
-            ProductIDs.legacyProductIdAliases.ContainsKey(productInfo.ProductID);
-
-        if (certType == null && !isLegacyProductId)
-        {
-            Logger.LogError($"Cannot find product ID {productInfo.ProductID} in the list of supported CSC Global products");
-            throw new ArgumentException($"Cannot find {productInfo.ProductID}", "ProductId");
-        }
-
-        Logger.LogInformation($"Validated product ID '{productInfo.ProductID}' configured for AnyGateway");
-        Logger.MethodExit(LogLevel.Debug);
+        Logger.LogInformation($"Validated product ID '{productId}' configured for AnyGateway");
+        return Task.CompletedTask;
     }
 
-    // moved in a later M5 run
+    /// <summary>
+    ///     The connection settings as the Gateway shows them. The base class builds them from
+    ///     <see cref="CscGlobalConfig" />; one value is put back here.
+    /// </summary>
+    /// <remarks>
+    ///     The toolkit gives a secret no default (null), whatever its declaration says, and has no switch for it.
+    ///     The Gateway has always been given an empty text for <c>ApiKey</c> and <c>BearerToken</c>, so the base
+    ///     class's method is hidden for that one value. Every other name, type, default, description and the order
+    ///     are the base class's.
+    /// </remarks>
     public new Dictionary<string, PropertyConfigInfo> GetCAConnectorAnnotations()
     {
-        return CscGlobalConfig.ConnectorAnnotations().ToDictionary(a => a.Name, a => new PropertyConfigInfo
-        {
-            Comments = a.Description,
-            Hidden = a.Hidden,
-            // The toolkit gives null for a secret, whatever its Default; the Gateway has always been given "".
-            DefaultValue = a.DefaultValue ?? string.Empty,
-            Type = a.Type
-        });
+        var annotations = base.GetCAConnectorAnnotations();
+        foreach (var annotation in annotations.Values)
+            annotation.DefaultValue ??= string.Empty;
+        return annotations;
     }
 
-    // moved in a later M5 run
-    public new Dictionary<string, PropertyConfigInfo> GetTemplateParameterAnnotations()
-    {
-        return new Dictionary<string, PropertyConfigInfo>
-        {
-            [EnrollmentConfigConstants.Term] = new()
-            {
-                Comments = "OPTIONAL: Certificate term (e.g. 12 or 24 months)",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "Number"
-            },
+    /// <summary>
+    ///     The enrollment (template) parameters. The base class builds <c>GetTemplateParameterAnnotations</c> from
+    ///     this class, and binds the parameters of a template and of every enrollment request to it. Every parameter
+    ///     in it is optional text, so no request and no template is refused for a parameter, as none ever was.
+    ///     The hooks still read the parameters as the Gateway sent them (<c>ProductParameters</c>).
+    /// </summary>
+    public override Type? ProductConfigType => typeof(CscGlobalProductConfig);
 
-            [EnrollmentConfigConstants.ApplicantFirstName] = new()
-            {
-                Comments = "OPTIONAL: Applicant First Name",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
+    // Command uses this list to auto-resolve a CA for a template when none is explicitly
+    // selected (matches a template's product ID against each CA's advertised list). Existing
+    // Certificate Templates created before the 1.2.0 product rename are still configured with
+    // the pre-1.2.0 legacy names, so those must be advertised here too, or auto-resolution
+    // fails for them with "No CA was found to issue the specified template" even though
+    // explicit CA selection still works.
+    private static readonly IReadOnlyList<string> OfferedProductIds = ProductIDs.productIds
+        .Concat(ProductIDs.legacyProductIdAliases.Keys)
+        .ToArray();
 
-            [EnrollmentConfigConstants.ApplicantLastName] = new()
-            {
-                Comments = "OPTIONAL: Applicant Last Name",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.ApplicantEmailAddress] = new()
-            {
-                Comments = "OPTIONAL: Applicant Email Address",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.ApplicantPhone] = new()
-            {
-                Comments = "OPTIONAL: Applicant Phone (+nn.nnnnnnnn)",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.DomainControlValidationMethod] = new()
-            {
-                Comments = "OPTIONAL: Domain Control Validation Method (e.g. EMAIL)",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.OrganizationContact] = new()
-            {
-                Comments = "OPTIONAL: Organization Contact (selected from CSC configuration)",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.BusinessUnit] = new()
-            {
-                Comments = "OPTIONAL: Business Unit (selected from CSC configuration)",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.NotificationEmailsCommaSeparated] = new()
-            {
-                Comments = "OPTIONAL: Notification Email(s), comma separated",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.CnDcvEmail] = new()
-            {
-                Comments = "OPTIONAL: CN DCV Email (e.g. admin@yourdomain.com)",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.OrganizationCountry] = new()
-            {
-                Comments = "OPTIONAL: Organization Country",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            },
-
-            [EnrollmentConfigConstants.AdditionalSansCommaSeparatedDcvEmails] = new()
-            {
-                Comments = "OPTIONAL: Additional SANs DCV Emails, comma separated",
-                Hidden = false,
-                DefaultValue = string.Empty,
-                Type = "String"
-            }
-        };
-    }
-
-    // moved in a later M5 run
-    public new List<string> GetProductIds()
-    {
-        // Command uses this list to auto-resolve a CA for a template when none is explicitly
-        // selected (matches a template's product ID against each CA's advertised list). Existing
-        // Certificate Templates created before the 1.2.0 product rename are still configured with
-        // the pre-1.2.0 legacy names, so those must be advertised here too, or auto-resolution
-        // fails for them with "No CA was found to issue the specified template" even though
-        // explicit CA selection still works (that path goes through the more lenient
-        // ValidateProductInfo, which already accepts legacy names via legacyProductIdAliases).
-        return ProductIDs.productIds
-            .Concat(ProductIDs.legacyProductIdAliases.Keys)
-            .ToList();
-    }
-
-    // moved in a later M5 run. The base class requires the property; the Gateway is still given GetProductIds().
-    public override IReadOnlyList<string> ProductIds => GetProductIds();
+    /// <summary>
+    ///     The product ids the plugin offers: the ten current names, then the seven older names that are still
+    ///     accepted. The base class hands this list to the Gateway (<c>GetProductIds</c>) and refuses, in product
+    ///     validation and in enrollment, a product id that is not in it, without regard to case.
+    /// </summary>
+    public override IReadOnlyList<string> ProductIds => OfferedProductIds;
 
     #region PRIVATE
 
