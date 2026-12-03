@@ -267,12 +267,14 @@ blocking wait in get single record (6.10, D3) is gone. The line numbers in this 
 - Thrown: `ArgumentNullException` for either null argument (P:63-64). Nothing else is caught.
 - Logged: Information `CA is Enabled|Disabled.` (P:75), Information `CSCGlobalCAPlugin initialized successfully` (P:101).
 - Tests: TP:69-167.
+- Since stage M5 (run 1) the base class binds and logs and the plugin keeps a part of the old method: section 6.14.
 
 ### 6.2 Validate connection (`ValidateCAConnectionInfo`, P:624-646)
 
 - CA calls: **none**. No setting is checked for presence or shape.
 - Reads `Enabled` from the dictionary passed in; when false logs a Warning and returns (P:638-643).
 - Returns normally in every case, including a null dictionary (tests TP:1072-1090).
+- Since stage M5 (run 1) this is the base class's method and the `ValidateAsync` hook: section 6.14.
 
 ### 6.3 Validate product (`ValidateProductInfo`, P:649-683)
 
@@ -287,6 +289,7 @@ blocking wait in get single record (6.10, D3) is gone. The line numbers in this 
 - CA calls: **none**.
 - Disabled: Warning, return (P:603-608). Enabled: logs Information `Ping request received` (P:612) and returns.
 - The `try/catch` at P:610-618 wraps only a log call; it cannot be reached in practice.
+- Since stage M5 (run 1) this is the base class's method and the `PingAsync` hook; the `try/catch` is gone: section 6.14.
 
 ### 6.5 Enroll: common entry (P:332-564)
 
@@ -498,6 +501,46 @@ One answer changed in stage M4 and is the old one again since 2026-12-03 (toolki
 Tests: the eight `GetEndEntityCertificate_*` tests in TP are unchanged and pass;
 `cscglobal-caplugin.Tests/CertificateChainTests.cs` gives the same inputs, and more, to `CertificateChain.Parse` and to
 the plugin.
+
+### 6.14 Initialize, connection validation and ping since stage M5 (run 1)
+
+The plugin class derives from the toolkit's `CAPluginBase<CscGlobalConfig>` (package Keyfactor.CAPlugin.Toolkit.Gateway,
+which brings Core and Sync). Connection validation and ping are the base class's methods and reach the plugin's hooks
+`ValidateAsync` and `PingAsync`; both hooks still make no call to the CA (Q15). The base class implements every member
+of `IAnyCAPlugin` and none of them can be overridden, so for an operation not yet moved the plugin hides the base
+class's method with its own and names `IAnyCAPlugin` again on the class; the Gateway then reaches the plugin's method
+(tests in `GatewayInterfaceTests`). `ProductIds` and `GetRecordAsync` exist because the base class requires them; they
+hand on what `GetProductIds()` and `GetSingleRecord` answer, and nothing calls `GetRecordAsync` yet.
+
+`Initialize` is the base class's with a part of the old one around it, because the base class's cannot be overridden,
+calls no hook, accepts null arguments, matches setting names without regard to case and does not say which values it
+refused. The plugin's `Initialize` checks the two arguments, calls the base class (which binds the settings for ping
+and validation, keeps the certificate reader and logs), then binds the settings a second time in exact case, without
+logging, for `Enabled`, `SyncFilterDays` (D34), `RenewalWindowDays` and the client, which the operations not yet moved
+read. Everything below was observed by running the plugin with a capturing logger, not read from the toolkit's
+documentation, which does not describe it.
+
+| Outcome (section) | Before | Now | Same for the Gateway? |
+|---|---|---|---|
+| Initialize, null config provider or null certificate reader (6.1) | `ArgumentNullException` | `ArgumentNullException`, same parameter name; thrown by the plugin before the base class is called (the base class would accept either) | Same |
+| Initialize, valid settings (6.1) | Returns; `Enabled`, `SyncFilterDays`, `RenewalWindowDays` and the client settings stored | Returns; the same values stored, from the plugin's exact-case binding | Same |
+| Initialize, malformed `Enabled`, `SyncFilterDays` or `RenewalWindowDays` (6.1, section 2) | Returns; default used, Warning per value; `SyncFilterDays` keeps its earlier value | Returns; the same values. The Warning comes from the base class and starts with `Configuration: ` | Same result; log text differs |
+| Initialize, `CAConnectionData` null or empty (6.1, section 14) | Returns with every default | Returns with every default | Same |
+| Initialize, a configuration the lenient binder still refuses (no input known) | `CaConfigurationException` | `CaConfigurationException`, from the plugin's second binding, after the base class has logged its own findings | Same exception; not exercised |
+| Initialize, a setting name in another case, such as `enabled` | Ignored | Ignored by the operations not yet moved; **bound by the base class**, so ping sees it | Differs for ping only |
+| Initialize, logging (6.1) | Information `CA is Enabled\|Disabled.` and `CSCGlobalCAPlugin initialized successfully`; Debug entry and exit lines | The two Information lines are unchanged. New from the base class: Information `Configuration: Setting '{name}' not supplied; using default '{value}'.` for each setting left out, and Information `Configuration loaded: {…}`. No Debug entry and exit lines | Log only |
+| Validate connection, enabled, any dictionary including null, an unknown key or malformed values (6.2) | Returns; no CA call | Returns; no CA call | Same |
+| Validate connection, `Enabled` false in the dictionary (6.2) | Warning, returns; no CA call | Returns; no CA call. Information, not Warning, with other words | Same result; log differs |
+| Validate connection, on a plugin that was never initialized | Returns | Returns | Same |
+| Validate connection, a setting name in another case | `enabled` = `false` was ignored: validation ran (and did nothing) | Bound: validation is skipped | Same result (returns); log differs |
+| Validate connection, effect on the settings in use | None | None: a later ping still goes by what `Initialize` bound | Same |
+| Ping, enabled (6.4) | Information `Ping request received`, returns; no CA call | The same line, from the hook; returns; no CA call | Same |
+| Ping, disabled (6.4) | Warning, returns; no CA call | Returns; no CA call. Information, not Warning, with other words | Same result; log differs |
+| Ping, the `try/catch` that could not be reached (6.4) | `Exception("Error attempting to ping CSCGlobal: …")`, never produced | Deleted; the hook has nothing that throws | Same |
+| Ping before `Initialize` | Returns (the CA counts as enabled) | **`CaConfigurationException` "The plugin has not been configured."**, with an Error line | Differs |
+
+Not observed: what the base class does when its own binding reports an error (no input is known to cause one), and
+anything against a real Gateway.
 
 ---
 
@@ -728,6 +771,12 @@ changed: for a certificate beside a block of bad base64 it expects the certifica
 stage M4 had it expect `""`; the test is renamed
 `BadBase64BesideACertificate_ToolkitThrowsUnlessToldToSkip_PluginAnswersTheCertificateAsTheOldParserDid`.
 
+Since stage M5, run 1 (`dotnet test` on 2026-12-03: **506 passed**, from 490 before the run): no test was removed or
+changed, and none needed its setup adapted. 16 cases were added in `GatewayInterfaceTests`, which calls the plugin
+through `IAnyCAPlugin` as the Gateway does: `Initialize` still refuses null arguments and stores what the operations
+not yet moved read; ping and connection validation return without a call to the CA, enabled or disabled; and every
+operation not yet moved still reaches the plugin's own method. Still not covered: any log line, the real Gateway.
+
 ---
 
 ## 12. Defects and risks
@@ -874,6 +923,14 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Order of the request headers | `Accept`, `Authorization`, `apikey` | `Authorization`, `apikey`, `Accept`. Same headers, same values | Decided | 2026-12-03 |
 | Toolkit packages (after stage M4) | 0.1.0-preview.7 | 0.1.0-preview.8, every toolkit package; no change to other package versions. The certificate parsing workarounds of stage M4 became `CertificateChain.TryParse` and `PemHelpers.SplitCertificates(text, skipUnreadable: true)`, except for an empty block (section 6.13, Q28). `GatewayStatusCode` is not used before stage M5 | Decided (named in the prompt) | 2026-12-03 |
 | Minimum Gateway SDK (before stage M5) | Keyfactor.AnyGateway.IAnyCAPlugin 3.1.0, Keyfactor.PKI 8.1.1 | Keyfactor.AnyGateway.IAnyCAPlugin 3.3.0, Keyfactor.PKI 8.3.1, which the toolkit's Gateway package needs. Builds with no new warnings and all 490 tests pass unchanged. A breaking change for the changelog: the plugin needs a Gateway that loads these versions. Which Gateway version that is has not been checked, and the manifest still names `24.2.0` (Q2) | Decided | 2026-12-03 |
+| Toolkit package (stage M5, run 1) | Keyfactor.CAPlugin.Toolkit.Gateway not referenced | Referenced at 0.1.0-preview.8; it brings Keyfactor.CAPlugin.Toolkit.Core and Keyfactor.CAPlugin.Toolkit.Sync, which are now in the plugin's output folder. No other package or version changed | Proposed | 2026-12-03 |
+| Plugin class (stage M5, run 1). No difference for the Gateway in the operations not yet moved: it reaches the plugin's own methods (section 6.14) | Implements `IAnyCAPlugin` itself | Derives from the toolkit's `CAPluginBase<CscGlobalConfig>`; `Initialize`, `ValidateCAConnectionInfo` and `Ping` run in the base class | Proposed | 2026-12-03 |
+| Log lines of `Initialize` (stage M5, run 1). Information `CA is Enabled\|Disabled.` and `CSCGlobalCAPlugin initialized successfully` and the two Debug `… configured to … days` lines are unchanged | Debug entry and exit lines. Warning for a malformed value: the binder's sentence, for example `Setting 'Enabled' must be true or false (got 'x'). The value is ignored and the default is used.` No line for a setting that takes its default (kept so in stage M2) | No entry and exit lines. The Warning starts with `Configuration: `. **New, from the base class, with no switch:** Information `Configuration: Setting '{name}' not supplied; using default '{value}'.` for every setting left out, and Information `Configuration loaded: {CscGlobalUrl=…, ApiKey=[REDACTED], BearerToken=[REDACTED], …}`, which shows the address and every non-secret value and also lists settings this plugin removed (`PageSize`, `ForceCompleteSync`, `IgnoreExpired`, `SyncFailureRatio`, `SyncFailureMinSample`, `TraceHttp`, `MaxExtraWorkPerSync`, `EnableExperimentalFeatures`) and `MaxPageSize`, with the toolkit's defaults | Proposed | 2026-12-03 |
+| Log lines of ping (stage M5, run 1). Information `Ping request received` is unchanged; the result is unchanged | Entry and exit lines. Disabled: **Warning** `The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping Ping.` | Information `[ping:{id}] begin` and `[ping:{id}] end ({n} ms)`; Debug `step preflight OK` and `step ping OK`. Disabled: **Information** `[ping:{id}] The plugin is disabled; ping skipped.` No entry and exit lines | Proposed | 2026-12-03 |
+| Log lines of connection validation (stage M5, run 1). The result is unchanged | Debug entry and exit lines and `Validating CA connection info with {n} entries`. Disabled: **Warning** `… Skipping ValidateCAConnectionInfo.` A Warning for each malformed value (since stage M2) | Information `[validate-connection:{id}] begin` and `end ({n} ms)`; Debug `step bind OK`, `step connect OK`. Disabled: **Information** `[validate-connection:{id}] The plugin is disabled; connection check skipped.` **No Warning for a malformed value**: an operator who saves `Enabled` = `maybe` is not told it will be ignored | Proposed | 2026-12-03 |
+| Ping before `Initialize` (stage M5, run 1). The Gateway is not known to do this | Returns | `CaConfigurationException` "The plugin has not been configured.", logged at Error | Proposed | 2026-12-03 |
+| A setting name in another case, for ping and connection validation (stage M5, run 1) | Names bind in exact case only (kept so in stage M2): `enabled` = `false` is ignored everywhere | The base class binds names without regard to case and has no switch: with `enabled` = `false` ping is skipped and connection validation is skipped, while enroll, revoke and synchronize, not yet moved, still treat the CA as enabled; `Initialize` then logs both `Configuration loaded: {… Enabled=False …}` and `CA is Enabled.` Every operation moved in a later run will bind this way | Proposed | 2026-12-03 |
+| Settings bound twice in `Initialize` (stage M5, run 1) | Once | Once by the base class and once, without logging, by the plugin in exact case, because the base class does not say which values it refused and D34 needs that. No difference in what is stored. Goes away when the last operation that reads the plugin's own copy has moved, except for D34 | Proposed | 2026-12-03 |
 
 ---
 
@@ -909,4 +966,8 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q26 | Should a status word in another case, or with blanks around it, be accepted as the toolkit's `StatusMap` does (D29, Q10)? Until decided the plugin refuses it as before. |
 | Q27 | From stage M5 the base class works with `CertStatus`, which has one pending state. Must get single record keep reporting INITIALIZED (20) for `Initial` and INPROCESS (30) for `Pending`, and does the toolkit's Gateway package offer a way to? Toolkit 0.1.0-preview.8 documents `GatewayStatusCode` on `CaCertificateRecord` and `EnrollOutcome` for this; not used before stage M5. |
 | Q28 | Toolkit 0.1.0-preview.8: a `CERTIFICATE` block with nothing in it makes `CertificateChain.Parse` and `TryParse` throw `CryptographicException`, with and without `skipUnreadableBlocks`, and `PemHelpers.SplitCertificates` returns it as a certificate. The documentation says `CaPluginException` only, false from `TryParse`, and that an unreadable block is skipped. Is that to be corrected in the toolkit? Until then the plugin keeps one catch and one per-block test for it (section 6.13). |
-
+| Q29 | Stage M5: `CAPluginBase` implements every `IAnyCAPlugin` member and none can be overridden, so while operations are moved one at a time the plugin hides the ones not yet moved and names `IAnyCAPlugin` again. Is that the intended way to move a plugin in steps? It ends when the last operation has moved. |
+| Q30 | Stage M5: the base class binds setting names without regard to case and offers no `CaseSensitiveKeys`. Is that accepted for this plugin from now on (section 14), or does the toolkit need the switch? |
+| Q31 | Stage M5: the base class's `Initialize` calls no hook and does not expose which values the binder refused or which were supplied. D34 (`SyncFilterDays` keeps its earlier value) therefore needs the plugin's own second binding. When synchronize moves: keep D34 that way, or let a malformed or missing value mean 0 (5 days)? |
+| Q32 | Stage M5: the base class's `Initialize` accepts a null config provider and a null certificate reader. The plugin still throws `ArgumentNullException` first. Keep that? |
+| Q33 | Stage M5: the base class logs `Configuration loaded: {…}` with settings this plugin removed, and an Information line for every defaulted setting, at every `Initialize`; neither can be turned off. Accepted? |

@@ -11,6 +11,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Keyfactor.AnyGateway.Extensions;
 using Keyfactor.CAPlugin.Toolkit.Abstractions;
+using Keyfactor.CAPlugin.Toolkit.Gateway;
 using Keyfactor.CAPlugin.Toolkit.Http;
 using Keyfactor.CAPlugin.Toolkit.Logging;
 using Keyfactor.CAPlugin.Toolkit.Pki;
@@ -20,22 +21,35 @@ using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
 using Keyfactor.Logging;
 using Keyfactor.PKI.Enums.EJBCA;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
-public class CSCGlobalCAPlugin : IAnyCAPlugin
+/// <summary>
+///     The CSC Global plugin on the toolkit's <see cref="CAPluginBase{TConfig}" />. Stage M5 moves it one operation
+///     at a time: connection validation and ping run in the base class and reach the hooks
+///     <see cref="ValidateAsync" /> and <see cref="PingAsync" />. Every other operation is still the plugin's own
+///     method, marked "moved in a later M5 run".
+/// </summary>
+/// <remarks>
+///     The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
+///     Naming the interface again here makes the Gateway call the plugin's own method for an operation not yet
+///     moved, in place of the base class's.
+/// </remarks>
+public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
 {
     private readonly RequestManager _requestManager;
-    private readonly ILogger Logger;
     private readonly object _clientLock = new();
-    private ICertificateDataReader _certificateDataReader;
     private Func<CscGlobalConfig, ICscGlobalClient> _clientFactory = config => new CscGlobalClient(config);
     private ICscGlobalClient? _client;
     private CscGlobalConfig _connection = new();
 
+    // moved in a later M5 run: enroll still reads the Gateway's certificate reader from here. The base class keeps
+    // it too, as CertificateData, for the hooks.
+    private ICertificateDataReader _certificateDataReader;
+
     public CSCGlobalCAPlugin()
     {
-        Logger = LogHandler.GetClassLogger<CSCGlobalCAPlugin>();
         _requestManager = new RequestManager();
     }
 
@@ -91,14 +105,29 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
     // whether to submit a paid Renewal or a free Reissue under the still-active order.
     public int RenewalWindowDays { get; set; }
 
-    //done
-    public void Initialize(IAnyCAPluginConfigProvider configProvider, ICertificateDataReader certificateDataReader)
-    {
-        Logger.MethodEntry(LogLevel.Debug);
-        if (configProvider == null) throw new ArgumentNullException(nameof(configProvider));
-        _certificateDataReader = certificateDataReader ?? throw new ArgumentNullException(nameof(certificateDataReader));
+    /// <summary>A value of the wrong kind takes its default with a Warning and does not refuse the configuration.</summary>
+    protected override bool LenientSettings => true;
 
-        var bound = CscGlobalConfig.Bind(configProvider.CAConnectionData, Logger);
+    /// <summary>
+    ///     The base class binds the settings for the operations it runs, keeps the Gateway's certificate reader and
+    ///     logs the configuration. What is left here is what it does not do and the plugin always has.
+    /// </summary>
+    /// <remarks>
+    ///     The base class's Initialize cannot be overridden and calls no hook, accepts a null argument, matches setting
+    ///     names without regard to case and does not say which values it refused. So the null checks stay, and the
+    ///     settings are bound a second time, in exact case, for the operations not yet moved and for
+    ///     <see cref="SyncFilterDays" />. The second binding logs nothing: the base class has reported the values.
+    /// </remarks>
+    public new void Initialize(IAnyCAPluginConfigProvider configProvider, ICertificateDataReader certificateDataReader)
+    {
+        if (configProvider == null) throw new ArgumentNullException(nameof(configProvider));
+        if (certificateDataReader == null) throw new ArgumentNullException(nameof(certificateDataReader));
+
+        base.Initialize(configProvider, certificateDataReader);
+
+        // moved in a later M5 run: the reader and the settings as the operations not yet moved read them.
+        _certificateDataReader = certificateDataReader;
+        var bound = CscGlobalConfig.Bind(configProvider.CAConnectionData, NullLogger.Instance);
 
         lock (_clientLock)
         {
@@ -124,11 +153,10 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         Logger.LogDebug("RenewalWindowDays configured to {Days} days", RenewalWindowDays);
 
         Logger.LogInformation("CSCGlobalCAPlugin initialized successfully");
-        Logger.MethodExit(LogLevel.Debug);
     }
 
-    //done
-    public async Task<AnyCAPluginCertificate> GetSingleRecord(string caRequestID)
+    // moved in a later M5 run
+    public new async Task<AnyCAPluginCertificate> GetSingleRecord(string caRequestID)
     {
         try
         {
@@ -172,8 +200,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         }
     }
 
-    //done
-    public async Task Synchronize(BlockingCollection<AnyCAPluginCertificate> blockingBuffer, DateTime? lastSync,
+    // moved in a later M5 run
+    public new async Task Synchronize(BlockingCollection<AnyCAPluginCertificate> blockingBuffer, DateTime? lastSync,
         bool fullSync, CancellationToken cancelToken)
     {
         Logger.LogTrace($"Full Sync? {fullSync.ToString()}");
@@ -301,8 +329,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         Logger.LogInformation($"Sync queued {queuedCount} certificate(s), skipped {skippedCount}");
     }
 
-    //done
-    public async Task<int> Revoke(string caRequestID, string hexSerialNumber, uint revocationReason)
+    // moved in a later M5 run
+    public new async Task<int> Revoke(string caRequestID, string hexSerialNumber, uint revocationReason)
     {
         Logger.MethodEntry(LogLevel.Debug);
         using var flow = FlowLogger.Begin(Logger, "Revoke");
@@ -352,8 +380,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         }
     }
 
-    //do
-    public async Task<EnrollmentResult> Enroll(string csr, string subject, Dictionary<string, string[]> san,
+    // moved in a later M5 run
+    public new async Task<EnrollmentResult> Enroll(string csr, string subject, Dictionary<string, string[]> san,
         EnrollmentProductInfo productInfo, RequestFormat requestFormat, EnrollmentType enrollmentType)
     {
         if (productInfo == null) throw new ArgumentNullException(nameof(productInfo));
@@ -649,54 +677,25 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
             result.EnrollmentContext[entry.Key] = entry.Value;
     }
 
-    //done
-    public async Task Ping()
+    /// <summary>
+    ///     Health check. The plugin has never called the CA for it (baseline 6.4, Q15), so the hook only says it ran.
+    ///     The base class skips it while the CA is disabled.
+    /// </summary>
+    protected override Task PingAsync(CscGlobalConfig config, CancellationToken ct)
     {
-        Logger.MethodEntry();
-
-        if (!Enabled)
-        {
-            Logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping Ping.");
-            Logger.MethodExit();
-            return;
-        }
-
-        try
-        {
-            Logger.LogInformation("Ping request received");
-        }
-        catch (Exception e)
-        {
-            Logger.LogError(e, $"There was an error contacting CSCGlobal: {e.Message}.");
-            throw new Exception($"Error attempting to ping CSCGlobal: {e.Message}.", e);
-        }
-
-        Logger.MethodExit();
+        Logger.LogInformation("Ping request received");
+        return Task.CompletedTask;
     }
 
-    //do
-    public async Task ValidateCAConnectionInfo(Dictionary<string, object> connectionInfo)
-    {
-        Logger.MethodEntry(LogLevel.Debug);
-        Logger.LogDebug($"Validating CA connection info with {connectionInfo?.Count ?? 0} entries");
+    /// <summary>
+    ///     Called when an operator saves or tests the CA settings, after the base class has bound them. The plugin
+    ///     has never checked a setting or called the CA here (baseline 6.2, Q15), so there is nothing to do. The base
+    ///     class skips it while the settings say the CA is disabled.
+    /// </summary>
+    protected override Task ValidateAsync(CscGlobalConfig config, CancellationToken ct) => Task.CompletedTask;
 
-        // Honor the Enabled flag from the incoming connectionInfo (which may differ from
-        // Initialize's snapshot when the operator is currently editing the CA). If disabled,
-        // skip validation so the CA can be saved without valid credentials.
-        var incomingEnabled = CscGlobalConfig.Bind(connectionInfo, Logger).Config.Enabled;
-
-        if (!incomingEnabled)
-        {
-            Logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping ValidateCAConnectionInfo.");
-            Logger.MethodExit(LogLevel.Debug);
-            return;
-        }
-
-        Logger.MethodExit(LogLevel.Debug);
-    }
-
-    //do
-    public async Task ValidateProductInfo(EnrollmentProductInfo productInfo,
+    // moved in a later M5 run
+    public new async Task ValidateProductInfo(EnrollmentProductInfo productInfo,
         Dictionary<string, object> connectionInfo)
     {
         Logger.MethodEntry(LogLevel.Debug);
@@ -728,8 +727,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         Logger.MethodExit(LogLevel.Debug);
     }
 
-    //done
-    public Dictionary<string, PropertyConfigInfo> GetCAConnectorAnnotations()
+    // moved in a later M5 run
+    public new Dictionary<string, PropertyConfigInfo> GetCAConnectorAnnotations()
     {
         return CscGlobalConfig.ConnectorAnnotations().ToDictionary(a => a.Name, a => new PropertyConfigInfo
         {
@@ -741,8 +740,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         });
     }
 
-    //done
-    public Dictionary<string, PropertyConfigInfo> GetTemplateParameterAnnotations()
+    // moved in a later M5 run
+    public new Dictionary<string, PropertyConfigInfo> GetTemplateParameterAnnotations()
     {
         return new Dictionary<string, PropertyConfigInfo>
         {
@@ -844,8 +843,8 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         };
     }
 
-    //done
-    public List<string> GetProductIds()
+    // moved in a later M5 run
+    public new List<string> GetProductIds()
     {
         // Command uses this list to auto-resolve a CA for a template when none is explicitly
         // selected (matches a template's product ID against each CA's advertised list). Existing
@@ -857,6 +856,30 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         return ProductIDs.productIds
             .Concat(ProductIDs.legacyProductIdAliases.Keys)
             .ToList();
+    }
+
+    // moved in a later M5 run. The base class requires the property; the Gateway is still given GetProductIds().
+    public override IReadOnlyList<string> ProductIds => GetProductIds();
+
+    // moved in a later M5 run. The base class requires the hook. Nothing calls it yet: get single record, revoke
+    // and enroll are still the plugin's own methods. It hands on what GetSingleRecord answers, status number included.
+    protected override async Task<CaCertificateRecord?> GetRecordAsync(CscGlobalConfig config, string id,
+        CancellationToken ct)
+    {
+        var record = await GetSingleRecord(id);
+        return new CaCertificateRecord
+        {
+            CaRequestId = record.CARequestID,
+            Certificate = record.Certificate,
+            Status = record.Status switch
+            {
+                (int)EndEntityStatus.GENERATED => CertStatus.Issued,
+                (int)EndEntityStatus.REVOKED => CertStatus.Revoked,
+                (int)EndEntityStatus.FAILED => CertStatus.Failed,
+                _ => CertStatus.Pending
+            },
+            GatewayStatusCode = record.Status
+        };
     }
 
     #region PRIVATE
