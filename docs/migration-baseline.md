@@ -312,7 +312,9 @@ success each flow entry (`Flow: Enroll`, `Flow Step 01: …`) is added to `Enrol
 Flow summary text formats are at F:200-231 and F:239-270; both contain elapsed milliseconds.
 
 Since stage M5 (run 5) the Gateway reaches the base class's `Enroll`, and steps 1, 2, 6 and 7 are no longer as
-written here for every enrollment type: see section 6.18.
+written here for every enrollment type: see section 6.18. Since run 6 step 4 has an exception too: a
+`RenewOrReissue` request without a prior serial number makes the custom fields call after the base class's checks,
+not before them (section 6.19).
 
 ### 6.6 Enroll new (P:371-400)
 
@@ -358,6 +360,10 @@ A certificate is never returned from enrollment; it arrives later through synchr
 Tests: TP:523-570, TP:916, TRM:103-205, TRM:369-633, TC:95-139.
 
 ### 6.7 The renew-or-reissue decision (P:401-466)
+
+Since stage M5 (run 6) the decision is the base class hook `ResolveRenewOrReissueAsync`, and renewal (6.8) and
+reissue (6.9) are the hooks `RenewAsync` and `ReissueAsync`; section 6.19 compares each outcome below with what the
+Gateway receives now.
 
 1. `PriorCertSN` empty: Warning, FAILED, `…\n\nCannot renew or reissue: no prior certificate serial number was supplied.` (P:403-413; test TP:574).
 2. `_certificateDataReader.GetRequestIDBySerialNumber(priorSn)` (Gateway database, not the CA). Empty: FAILED,
@@ -613,7 +619,8 @@ for the one client per configuration. This holds for the hooks of 6.16, 6.17 and
 **The renew-or-reissue fallback** (6.7, not moved) used to call the plugin's `GetSingleRecord`. It now calls the hook
 directly through a private method that keeps the old wrapping (`Error Occurred getting single cert …`, Error line),
 so that enrollment answers as it did; it does not go through the base class, which would apply its own `Enabled`
-check and its own failure text inside an enrollment. That method goes when the decision is moved.
+check and its own failure text inside an enrollment. That method goes when the decision is moved. It went in run 6
+(section 6.19): the decision hook calls the hook `GetRecordAsync` directly and a failed read is no longer wrapped.
 
 Everything below was observed by running the plugin through `IAnyCAPlugin` with a mocked client and a capturing
 logger; the toolkit's documentation describes none of it beyond "return null when the CA has no such record; let
@@ -869,6 +876,10 @@ it. The decision hook still answers the label `Reissue` and decides nothing. The
 What is left: the base class's checks (disabled, product, CSR, subject), null parameters made empty, the
 Information line `…treating the request as Reissue`, and FAILED in place of null for the explicit types.
 
+**Since stage M5, run 6** this arrangement is gone: `EnrollRenewOrReissue` and `RenewOrReissueAsItWasAsync` are
+deleted and the three hooks are the real code (section 6.19). The row "`RenewOrReissue`, every outcome of 6.7 to
+6.9 (not moved)" in the table below describes run 5 only.
+
 The outcomes below are for a CSR the base class can read, sent as base64 on one line, unless the row says otherwise.
 "+ summary" is the appended text from the table above.
 
@@ -927,6 +938,134 @@ whether `productInfo` itself was null or not ("refuse both").
 Not observed: anything against a real Gateway or the real CA; in what form the Gateway sends the CSR (Q8); what the
 Gateway shows of the appended summary and of the new failure texts; whether the Gateway ever sends the explicit
 `Renew`, `Reissue` or `AlternateSSL` types, a null `productInfo` or null parameters.
+
+### 6.19 Renew, reissue and the decision between them since stage M5 (run 6)
+
+The decision is made in the base class hook `ResolveRenewOrReissueAsync`, and the renewal and the reissue are the
+hooks `RenewAsync` and `ReissueAsync`. Product validation and the annotations are not moved.
+
+**The decision hook** (`ResolveRenewOrReissueAsync`, which hands on to `DecideRenewOrReissueAsync`) reads
+`PriorCertSN` from the product parameters it is handed and, when there is one, makes the lookups of 6.5 and 6.7 in
+the order they were always made: **CA call 1** `GET /dbs/api/v2/admin/customfields`; the Gateway's
+`GetRequestIDBySerialNumber(priorSn)`; **CA call 2** `GET /dbs/api/v2/tls/certificate/{UUID}`; the rule (order date
+plus one year against `RenewalWindowDays`, `DateTime.TryParse` and `DateTime.UtcNow` as before, D12 kept); and, when
+there is no usable order date or the lookup throws (still swallowed with its Warning), the Gateway's
+`GetExpirationDateByRequestId` with the stored id as it is and, when that is null, the second read of the record
+(D10 and D11 kept: one more `GET /tls/certificate/{UUID}`, whose answer is never a date). It answers `Renew` or
+`Reissue` and records the steps `SubmitGetCustomFields`, `FetchLiveCertForDecision` and `DetermineRenewOrReissue`
+in the plugin's own flow named `Enroll`, with the same notes.
+
+**What the decision hook is not given, and how that was bridged.** The hook is handed the settings, the product id,
+the product parameters and a token. That is enough to decide: the prior serial number is in the parameters, the
+Gateway's reader is the base class's `CertificateData`, and the CSR, the subject and the SANs were never read for
+the decision. Three things are missing, each a gap in the toolkit:
+
+1. *No way to hand anything to the hook that acts on the decision.* The custom fields (read before the decision,
+   needed in the order) and the step summary (the requester sees the steps of the decision in `StatusMessage` and
+   `EnrollmentContext`, tests TP:1043, `RenewOrReissue_DecidesAndOrdersAsItAlwaysDid`) have to reach `RenewAsync` or
+   `ReissueAsync`. The hook has no `EnrollContext`, and the context the later hook gets has no place for them.
+   Bridge: the plugin keeps a `RenewOrReissueDecision` (custom fields, flow, refusal text) in an `AsyncLocal`. It
+   is set in `ResolveRenewOrReissueAsync`, which for that reason is not an `async` method, and read by the hook the
+   base class calls next. This relies on the base class calling both hooks in one asynchronous flow, which is not
+   documented; it is what run 5 relied on for its marker on preview.8. It is guarded by
+   `RenewOrReissue_TwoRequestsAtOnce_EachActsOnItsOwnDecision` and
+   `ExplicitRenewOrReissue_StillOrdersNothing_AlsoRightAfterARenewOrReissue`, and it fails closed: a hook that
+   finds no decision, or one already used, throws and no order is sent.
+2. *No way to answer "neither".* The hook must answer `Renew` or `Reissue` (anything else is a fault) or throw.
+   The two refusals of 6.7 (no prior serial number; no request id for it) are results with the step summary in
+   front, as the hooks return them. Bridge: the decision hook answers `Reissue` as a label and `ReissueAsync`
+   returns the refusal. For "no request id" the text is written in the decision hook, with the steps so far, and
+   handed on.
+3. *No flow to name a step in.* `EnrollNewAsync`, `RenewAsync` and `ReissueAsync` name each CA call in the base
+   class's flow (`ctx.Flow.Step`), so that its failure text says which call failed. The decision hook has no
+   flow: a fault in it is reported as `step=resolve-kind`, whichever lookup failed.
+
+**The order of the base class's steps** (observed with a temporary probe, removed; not documented): `start`
+(configuration, `Enabled`), `resolve-kind` (the decision hook), `check-product`, `parse-csr`, `key-policy`,
+`issue` (the subject, then the hook). The decision is therefore asked for **before** the product id, the CSR and
+the subject are checked. Two consequences:
+
+- A request **without** a prior serial number: the decision hook looks nothing up, not even the custom fields. The
+  custom fields call is made by `ReissueAsync`, after the checks, followed by the refusal as before. So a request
+  the base class refuses still causes no call (the decided rule holds, tests
+  `Enroll_UnreadableCsr_IsRefusedWithoutCallingTheCa` and its neighbours pass as written).
+- A request **with** a prior serial number: the lookups of the decision are made before the checks. When the base
+  class then refuses the request, the CA has been asked for the custom fields and, when the Gateway holds a
+  request id, for the record. Nothing is ordered. This cannot be avoided with the decision in this hook: the hook
+  is not given the CSR or the subject, and repeating the base class's checks in the plugin is what the stage
+  deletes. Section 14, Proposed.
+
+**The hooks.** `RenewAsync` keeps: the refusal when `Applicant Last Name` is not a key (D38); the second
+`GetRequestIDBySerialNumber`, whose answer goes to the CA as it is (D17); **CA call 3** `POST /dbs/api/v2/tls/renewal`
+with the body from `GetRenewalRequest` unchanged, the CSR text as the Gateway sent it (`EnrollContext.CsrText`),
+sent once; the Trace lines `Renew uUId` and `Renewal Response`; `GetRenewResponse` and `AttachFlowSummary`
+unchanged. `ReissueAsync` keeps the same for a reissue: the refusal without `Applicant Last Name`, the second
+lookup read down to its UUID and refused when shorter than 36, `POST /dbs/api/v2/tls/reissue`, `GetReIssueResult`.
+Both end the plugin's flow the decision hook began. Both are also called for the Gateway's explicit `Renew` and
+`Reissue` (`EnrollContext.RequestedKind`), which are answered as since run 5: the custom fields call, a Warning, and
+FAILED `Unhandled enrollment type {type} for product {id}` (Q52 is still open on what they should do).
+
+**Deleted from the plugin:** `EnrollRenewOrReissue` (the old body) and `RenewOrReissueAsItWasAsync`; the
+`try/catch` with the Error line `Enroll failed for product {id}: {flattened exception}`, the failed flow step
+`Enroll` and the result `{flow summary}\n\nEnrollment failed: {message}`; the Debug entry and exit lines; the
+Information line `Starting Enroll for product {id}, enrollment type {type}`; `LogEnrollmentOutcome` with its lines
+`Renewal|Reissue succeeded: …` (Information) and `Renewal|Reissue failed: …` (Error, the plugin's copy:
+`RequestManager` still writes `Renewal successfully submitted for …` and `Renewal failed: …` itself); and the run 2
+workaround `FallbackRevocationDateAsync` with its `try/catch`, its Error line `Error occurred getting single cert
+for CA request ID …` and its plain `Exception("Error Occurred getting single cert …")` (Q38). The one `try/catch`
+that stays is the plugin's rule of 6.7 step 6, a failed lookup at the CA falls back to the Gateway's expiry; a
+`catch` that only ends the plugin's flow when the decision hook fails rethrows.
+
+**The base class's log line and capability flags.** After the decision the base class logs Information
+`The Gateway left renew or reissue to the plugin; treating the request as {kind}.` It now names what the plugin
+decided (`Renew` or `Reissue`); in run 5 it always said `Reissue`. For the two refusals of 6.7 it still says
+`Reissue`, the label. It changes nothing the Gateway receives. The capability flags (`Capabilities`, with `Renew`
+and `Reissue`) are not overridden; with the defaults both hooks are reached, for the decided kinds and for the
+explicit types, and nothing was refused for a missing flag in any case run. Neither changes a result.
+
+Everything below was observed by running the plugin through `IAnyCAPlugin` with a mocked client, a mocked
+certificate reader and a capturing logger (a temporary probe, removed), unless the row says it was not run.
+"Before" is the plugin up to run 5, where the old code ran behind the hooks: the outcomes of 6.7 to 6.9 with the
+base class's changes of 6.18 already in place.
+
+| Outcome (6.5, 6.7 to 6.9) | Before | Now | Same result (status, message, id, certificate, context)? | Same CA calls and lookups, same order? |
+|---|---|---|---|---|
+| No prior serial number (absent, empty), 6.7 step 1 | 11, `{flow summary}\n\nCannot renew or reissue: no prior certificate serial number was supplied.`, no id, no context; the custom fields call only | The same, from `ReissueAsync` | Same | Same |
+| No request id in the Gateway for the serial number, step 2 | 11, `{flow summary}\n\nCannot renew or reissue: no prior request found for serial number {sn}.`; custom fields, then the Gateway lookup | The same; the text is written in the decision hook and returned by `ReissueAsync` | Same | Same |
+| Order date parses; order ends within `RenewalWindowDays`, step 4 | Renewal | Renewal (`Renew` from the decision hook) | Same | Same: custom fields, Gateway request id, `GET /tls/certificate/{UUID}`, Gateway request id, `POST /tls/renewal` |
+| Order date parses; order ends later | Reissue | Reissue | Same | Same, with `POST /tls/reissue` |
+| Order date missing or unparsable, step 5 | Gateway expiry: renewal when it is before now, else reissue; no expiry: the record read a second time, then reissue | The same | Same | Same: …, `GET` certificate, Gateway expiry, (`GET` certificate again), Gateway request id, the order |
+| The lookup at the CA throws, or the stored id is too short to read (step 6) | Swallowed with a Warning; step `FetchLiveCertForDecision` failed twice in the summary (`falling back to cert expiry: {message}`); the fallback as above | The same | Same | Same |
+| The fallback's own read of the record throws (step 6, D11) | 11, `{flow summary}\n\nEnrollment failed: Error Occurred getting single cert {reason}` | 11, `operation=enroll; step=resolve-kind; code={type of the exception as thrown}; detail={reason}`; no flow summary, no `Error Occurred getting single cert ` | **Differs**: `StatusMessage` (Decided: Q49, and Q34 for the prefix) | Same |
+| The custom fields call throws | 11, `{flow summary}\n\nEnrollment failed: {message}` | 11, `operation=enroll; step=resolve-kind; code={type}; detail={message}` with a prior serial number; `step=SubmitGetCustomFields` without one and for the explicit types | **Differs**: `StatusMessage` (Decided, Q49). The step named for a request with a prior serial number is the base class's, not the call | Same |
+| The Gateway's `GetRequestIDBySerialNumber` throws in the decision | 11, `…Enrollment failed: {message}` | 11, `operation=enroll; step=resolve-kind; code={type}; detail={message}` | **Differs**: `StatusMessage` (Decided, Q49, taken to cover a lookup that throws during enrollment as it covers a CA call) | Same |
+| Renewal, `Applicant Last Name` not a key (6.8) | 11, `{flow summary}\n\nOne click Renew Is Not Available for this Certificate Type.  Use the configure button instead.`; no order | The same | Same | Same: custom fields, Gateway request id, `GET` certificate |
+| Renewal accepted | 90, `CARequestID` = `result.status.uuid`, `Renewal Successfully Submitted For {commonName}`, no certificate, context = DCV entries then `Flow: Enroll`, `Flow Step 01: SubmitGetCustomFields`, `Flow Step 02: FetchLiveCertForDecision`, `Flow Step 03: DetermineRenewOrReissue`, `Flow Step 04: SubmitRenewal` | The same | Same | Same; `uuid` is the stored id as it is (D17), `csr` as before for every form of the text |
+| Renewal answered 400 with a `description` | 11, `{flow summary}\n\n{description}` | The same | Same | Same |
+| Renewal: 2xx without `result`, or a null response | 11, `{flow summary}\n\nCSC Global reported success but returned no result` (or `…returned no response for the renewal request`) | The same code (`GetRenewResponse`, `AttachFlowSummary`), not changed; not run through the plugin in this run | Same (by the code) | Same |
+| Renewal: another status, or the client throws | 11, `{flow summary}\n\nEnrollment failed: Renewal request failed with status code {code}: {body}` | 11, `operation=enroll; step=SubmitRenewal; code=HttpRequestException; detail={the same message}` | **Differs**: `StatusMessage` (Decided, Q49) | Same; sent once |
+| Reissue, `Applicant Last Name` not a key (6.9) | 11, `…One click Reissue Is Not Available for this Certificate Type.  Use the configure button instead.` | The same | Same | Same |
+| Reissue, the second lookup gives an id shorter than 36 | 11, `…Cannot reissue: no prior request found for the supplied certificate serial number.` | The same | Same | Same |
+| Reissue accepted | 90, id, `Reissue Successfully Submitted For {commonName}`, context as for a renewal with `Flow Step 04: SubmitReissue` | The same | Same | Same; `uuid` is the first 36 characters |
+| Reissue answered 400, 2xx without `result`, null response | As for a renewal, with "reissue" | The same code (`GetReIssueResult`, `AttachFlowSummary`), not changed; not run through the plugin in this run | Same (by the code) | Same |
+| Reissue: another status, or the client throws | 11, `…Enrollment failed: Reissue request failed with status code {code}: {body}` | 11, `operation=enroll; step=SubmitReissue; code=HttpRequestException; detail={the same message}` | **Differs**: `StatusMessage` (Decided, Q49) | Same; sent once |
+| A mandatory custom field missing from the parameters, or the second Gateway lookup throws, in a renewal or reissue | 11, `…Enrollment failed: {message}` | Not run. By what 6.18 shows, 11 with the base class's text and the last step named, which here is the base class's `issue` | **Differs**: `StatusMessage` (Decided, Q49) | Same |
+| Explicit `Renew` or `Reissue` (D15) | 11, `Unhandled enrollment type {type} for product {id}`, a Warning, the custom fields call only (since run 5; null before) | The same | Same | Same |
+| CA disabled | 11, the base class's sentence; no call (since run 5) | The same. The base class refuses before it asks for the decision: no call to the CA or to the Gateway's reader (test) | Same | Same (none) |
+| CSR unreadable or unsigned, product id not in the list, subject not a distinguished name; request **without** a prior serial number | 11, the base class's refusal; no call (since run 5) | The same | Same | Same (none) |
+| The same; request **with** a prior serial number | 11, the base class's refusal; **no call** | 11, the same refusal text. **The decision's lookups were made first**: the custom fields call, the Gateway's request id and, when there is one, `GET /tls/certificate/{UUID}` (and the fallback lookups). No order | Same result | **Differs** (Proposed): up to two reads at the CA and two lookups in the Gateway for a request that is refused |
+| The same, and a lookup of the decision throws (not run; follows from the order of the steps) | 11, the base class's refusal | 11, `operation=enroll; step=resolve-kind; code=…; detail=…`: the fault is met before the check | **Differs** (Proposed): `StatusMessage` | **Differs**, as the row above |
+| `productInfo` null, or parameters null, with `RenewOrReissue` | The custom fields call, then 11 `…no prior certificate serial number was supplied.` (since run 5) | The same | Same | Same |
+| Before `Initialize` | 11, `operation=enroll; step=start; code=CaConfigurationException; …` (6.18) | Not run in this run; the base class's `start` comes before the decision, as for a disabled CA | Same (not run) | Same (none) |
+| Logging | The plugin's flow lines `[Enroll:{id}] …`, Debug entry and exit, Information `Starting Enroll for product …`, `Renewal\|Reissue succeeded: …` or Error `… failed: …`, Error `Enroll failed for product …` for an exception, Error `Error occurred getting single cert …` for a failed second read; from the base class `…treating the request as Reissue` always | The plugin's flow lines, the Debug `Prior cert sn` line, every Warning and Trace line: unchanged. The five deleted lines are gone. From the base class: `…treating the request as Renew\|Reissue` after the steps of the decision; Error `[enroll:{id}] failed in step '{step}': …` for an exception. **When the base class refuses a request after the decision, the plugin's flow is never ended**: its `[Enroll:{id}] begin` has no `end` line | Log only | |
+
+Tests: one expectation was changed (Q49) and one test renamed; 13 cases were added (section 11). No test was left
+failing.
+
+Not observed: anything against a real Gateway or the real CA; whether the Gateway calls `Enroll` so that the two
+hooks of one request run in one asynchronous flow under every host (the bridge above fails closed if not); a
+cancelled token (the hooks pass theirs to the client where the old code passed none; the Gateway cannot cancel an
+enrollment).
 
 ---
 
@@ -1299,6 +1438,41 @@ moved and the plugin not yet changed, 540 cases, 537 passed and 3 failed): no te
 Still not covered by a test that stays: null parameters, a null `ProductID` without parameters, `AlternateSSL` and
 undefined enrollment types, an empty or null CSR, any log line, the real Gateway.
 
+Since stage M5, run 6 (`dotnet test -c Release` on 2026-12-03: **561 cases, 561 passed**; 548 before the run; with
+the hooks moved and no test touched, 548 cases, 547 passed and 1 failed): no test was removed and none is left
+failing.
+
+- One expectation was changed, under the decision of Q49 (the base class's FAILED text replaces the plugin's
+  `… failed: {message}` text when a CA call throws during an enrollment of any kind):
+  `GatewayInterfaceTests.RenewOrReissue_ClientThrows_StillReturnsThePluginsOwnFailedText`, renamed
+  `RenewOrReissue_ClientThrows_ReturnsTheBaseClassFailedText`. The message started `Flow: Enroll  [FAILED]  Total: `,
+  ended `\n\nEnrollment failed: boom` and contained `  [FAIL] SubmitGetCustomFields (` → the message is
+  `operation=enroll; step=resolve-kind; code=InvalidOperationException; detail=boom`. FAILED and a null context are
+  kept. The third of the old assertions went with the text it was about: the base class's text has no step summary,
+  and names its own step, not the call (section 6.19, gap 3).
+- One test was renamed with no assertion changed, because its name said the plugin's old code:
+  `RenewOrReissue_StillDecidesAndOrdersInThePluginsOwnCode` is now `RenewOrReissue_DecidesAndOrdersAsItAlwaysDid`
+  (two cases).
+- Every other renewal, reissue and decision case passes as written, in `CSCGlobalCAPluginTests`, `RequestIdTests`
+  and `GatewayInterfaceTests`, the cases that pin `Flow Step 01` to `Flow Step 04`, the `csr` field and "no call
+  to the CA" for a request the base class refuses among them.
+- 13 cases were added in `GatewayInterfaceTests`, through `IAnyCAPlugin`:
+  `RenewOrReissue_MakesTheSameLookupsAndCallsInTheSameOrder` (three: an order date; no order date and no expiry;
+  a failed lookup. The calls to the CA and to the Gateway's reader in one sequence, strict mocks);
+  `RenewOrReissue_NothingToDecideBy_IsRefusedAfterTheCustomFieldsCall_WithTheSameText` (two: no serial number, no
+  request id);
+  `RenewOrReissue_TheOrderFails_ReturnsTheBaseClassFailedTextNamingTheCall` (two: renewal, reissue; Q49);
+  `RenewOrReissue_TheSecondReadOfTheRecordFails_FailsTheRequestAndOrdersNothing` (Q49, Q34);
+  `RenewOrReissue_WithAPriorSerial_IsDecidedBeforeTheBaseClassRefusesTheRequest_AndOrdersNothing` (three: CSR,
+  product id, subject. It records a difference that is **not decided**, section 14: two reads at the CA before the
+  refusal, and no order);
+  `RenewOrReissue_Disabled_IsRefusedByTheBaseClassBeforeAnythingIsLookedUp` (Q40);
+  `RenewOrReissue_TwoRequestsAtOnce_EachActsOnItsOwnDecision` (the first request held at its lookup while a second
+  is decided and ordered: each gets its own kind, id and step summary).
+
+Still not covered by a test that stays: a renewal or reissue with a mandatory custom field missing, a Gateway
+lookup that throws, the explicit types beyond "one call, no order", any log line, the real Gateway.
+
 ---
 
 ## 12. Defects and risks
@@ -1492,6 +1666,11 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Enroll before `Initialize` (stage M5, run 5). The Gateway is not known to do this | FAILED `…Enrollment failed: Invalid URI: The URI is empty.` | FAILED `operation=enroll; step=start; code=CaConfigurationException; detail=The plugin has not been configured.`, logged at Error | Proposed | 2026-12-03 |
 | Log lines of enroll (stage M5, run 5). The plugin's flow lines `[Enroll:{id}] …`, the Debug `Prior cert sn` line, the Warning for `PriorCertSN`, the Trace `Enrollment Response` and every line of renewal and reissue are unchanged | New enrollment: Debug entry and exit; Information `Starting Enroll for product {id}, enrollment type New`; Information `New Enrollment succeeded: …` or Error `New Enrollment failed: …`; Error `Enroll failed for product {id}: {flattened exception}` | Information `[enroll:{id}] begin` and `end ({n} ms)` or `end with failure`, next to the plugin's own `[Enroll:{id}]` lines; Debug `step resolve-kind OK` … `step issue OK` and one per call the hook names; on an exception Error `[enroll:{id}] failed in step '{step}': {message}` with the exception; a refusal at Information. For `RenewOrReissue` also Information `The Gateway left renew or reissue to the plugin; treating the request as Reissue.`, **also when the request ends as a renewal** (the answer is a label until the decision is moved). The five old lines for new enrollment are gone | Proposed | 2026-12-03 |
 | Toolkit behaviour **not** adopted in M5 run 5; the old behaviour is kept until decided | Any key is sent to the CA. The flow summary in the message and the context is the plugin's own (`Flow: Enroll`, two steps). The calls use the address and credentials bound in exact case. The renew-or-reissue decision, the renewal and the reissue run in the plugin's old code | The toolkit would: refuse keys outside its default list (RSA below 2048, seen with RSA-1024) at step `key-policy`, switched off by overriding `ConstraintsFor` with an empty `KeyPolicy` (since preview.9 by overriding the `KeyPolicy` property with `new KeyPolicy()`, which is documented to apply no rule); offer its own flow (`ctx.Flow`) for the summary; hand the hook the parsed subject, SANs and CSR fields and the settings bound without regard to case (in exact case since preview.9, `CaseSensitiveSettings`), none of which the hook uses beyond the CSR text, the SAN dictionary, the product id and the parameters; and have `ResolveRenewOrReissueAsync` make the decision, which here only answers a label | Proposed | 2026-12-03 |
+| Renewal, reissue and the decision: failures that were exceptions (stage M5, run 6; section 6.19). Still a returned FAILED (11) result with no request id and no context, after the same calls. One test expectation was changed under the decision (section 11) | `{flow summary}\n\nEnrollment failed: {message}`: for a custom fields call, a Gateway lookup, a renewal or a reissue that throws (`…Renewal request failed with status code {code}: {body}`), a mandatory custom field that is missing, and a failed second read of the record in the decision's fallback, which read `…Enrollment failed: Error Occurred getting single cert {reason}` | `operation=enroll; step={step}; code={exception type name}; detail={message, redacted}`; no flow summary, no `Enrollment failed: `. The step is `SubmitRenewal` or `SubmitReissue` for the order, `SubmitGetCustomFields` for a request without a prior serial number and for the explicit types, and **`resolve-kind` for everything that fails in the decision hook** (the custom fields call, the Gateway lookup, the second read), because that hook is handed no flow to name a step in. The second read is no longer wrapped: the code is the type as thrown and the detail has no `Error Occurred getting single cert ` (Q34) | Decided 2026-12-03 (Q49: the base class's text when a CA call throws during an enrollment of any kind; Q34 for the unwrapped read) | 2026-12-03 |
+| RenewOrReissue: lookups made before the base class's checks (stage M5, run 6; section 6.19). Only for a request that carries a prior serial number and that the base class then refuses: an unreadable or unsigned CSR, a product id not in the list, a subject that is not a distinguished name. The result is unchanged, and no order is sent | Since run 5: FAILED (11) with the base class's refusal, and **no call** to the CA or to the Gateway's certificate reader (before stage M5 the whole order was sent) | The same result, but the decision has run first: `GET /admin/customfields`, the Gateway's `GetRequestIDBySerialNumber` and, when the Gateway holds a request id, `GET /tls/certificate/{UUID}` (with the fallback, the Gateway's expiry and a second `GET`). The base class asks `ResolveRenewOrReissueAsync` before it checks the product id, the CSR and the subject, does not hand it the CSR or the subject, and has no switch for the order. A request without a prior serial number still causes no call. Recorded by the test `RenewOrReissue_WithAPriorSerial_IsDecidedBeforeTheBaseClassRefusesTheRequest_AndOrdersNothing` | Proposed | 2026-12-03 |
+| RenewOrReissue: a lookup of the decision fails for a request the base class would refuse (stage M5, run 6). Follows from the row above; not run | Since run 5: FAILED (11) with the base class's refusal (`The certificate request is not readable: …` and its siblings); nothing was looked up | FAILED (11) `operation=enroll; step=resolve-kind; code=…; detail=…`: the fault in the decision is met before the check, and is logged at Error where the refusal was logged at Information | Proposed | 2026-12-03 |
+| Log lines of renewal and reissue (stage M5, run 6). The plugin's flow lines `[Enroll:{id}] …` with the steps `SubmitGetCustomFields`, `FetchLiveCertForDecision`, `DetermineRenewOrReissue`, `SubmitRenewal` or `SubmitReissue`, the Debug `Prior cert sn` line, every Warning (no serial number, no request id, one click not available, the failed lookup, the unhandled type), the Trace lines `Renew uUId`, `Reissue uUId`, `Renewal Response`, `Reissue Response` and `RequestManager`'s own lines are unchanged | Debug entry and exit; Information `Starting Enroll for product {id}, enrollment type {type}`; Information `Renewal\|Reissue succeeded: {message}` or Error `Renewal\|Reissue failed: {message}` from the plugin class; Error `Enroll failed for product {id}: {flattened exception}` for an exception; Error `Error occurred getting single cert for CA request ID {id}: {message}` for a failed second read. From the base class, since run 5: Information `…treating the request as Reissue`, whatever was decided | Those five lines are gone. From the base class: Information `The Gateway left renew or reissue to the plugin; treating the request as Renew\|Reissue.`, now what was decided, written after the decision's steps (for the two refusals of 6.7 it says `Reissue`, a label); Debug `step SubmitRenewal OK` or `step SubmitReissue OK`; for an exception Error `[enroll:{id}] failed in step '{step}': {message}` with the exception and Information `end with failure`. The plugin's flow now begins in the decision hook and ends in the hook that follows: **when the base class refuses the request in between, `[Enroll:{id}] begin` has no `end` line** | Proposed | 2026-12-03 |
+| Toolkit behaviour **not** adopted in M5 run 6; the old behaviour is kept until decided | The decision is the plugin's rule as coded: order date plus one year against `RenewalWindowDays`, the fallbacks, D10, D11, D12. Both refusals of 6.7 are FAILED results with the step summary. The explicit `Renew` and `Reissue` order nothing (D15, FAILED since run 5). The certificate a renewal or reissue replaces is left alone. The step summary is the plugin's own flow | The toolkit would: offer `RenewalPolicy.Decide` for the rule (not used: the rule and its fallbacks are kept as they are); refuse a `Renew` or `Reissue` whose flag is taken out of `Capabilities` with its own message (the flags are left at their defaults, so nothing is refused for them); have the explicit types run the renewal and the reissue, since the same hooks are called for them (the hooks tell them apart by `EnrollContext.RequestedKind` and still order nothing, Q52); offer `RevokeReplacedCertificateAsync` after a renewal or reissue (not called); and offer its own flow for the summary | Proposed | 2026-12-03 |
 
 ---
 
@@ -1516,7 +1695,7 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q15 | May validate connection and ping start calling the CA, and may revoke read the record first (`GuardRevocations`)? Each is a request the CA does not receive today. |
 | Q16 | Should `Enabled` and `RenewalWindowDays` appear in the manifest and README? They are offered by the code and listed in neither. |
 | Q17 | Are the pre-1.0.2 parameter names (`CN DCV Email (admin@boingy.com)`, `Aplicant Pgone (+nn.nnnnnnnn)`) still present in any deployed template, and should they become aliases? |
-| Q18 | How is the renew-or-reissue decision, which needs a CA call and an async Gateway lookup, to be made from `ResolveRenewOrReissue`, which is documented without a cancellation token? |
+| Q18 | How is the renew-or-reissue decision, which needs a CA call and an async Gateway lookup, to be made from `ResolveRenewOrReissue`, which is documented without a cancellation token? **Resolved 2026-12-03 (stage M5, run 6): toolkit 0.1.0-preview.9 has `ResolveRenewOrReissueAsync`, with the product parameters and a token, and the decision is made there (section 6.19). What that hook still lacks is Q54 to Q56.** |
 | Q19 | **Stage M3 stopped on this.** The toolkit refuses plain http to any host that is not loopback and has no switch. Is that accepted for this plugin (then the row in section 14 becomes Decided), or must an `http://` address that works today keep working (then the toolkit needs a switch, or the client cannot be built on `HttpClientBuilder`)? Does any deployed CA record have an `http://` address? |
 | Q20 | Does the CSC API ever answer with a redirect? The old client followed one; the toolkit's does not. |
 | Q21 | Is 100 seconds the timeout wanted, for one call with all its retries? The list is one unpaged request (D6, Q4) and may be the slowest call. |
@@ -1536,7 +1715,7 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q35 | Stage M5, run 2: the base class gives the Gateway a null `Certificate` where the plugin gave `""` (no certificate yet, or none found in the text). Does the Gateway treat the two alike? The toolkit has no switch. **Answered 2026-12-03: null is accepted (section 14). Still to be checked against a Gateway sandbox before release.** |
 | Q36 | Stage M5, run 2: get single record is now refused when the CA is disabled (D36 goes away), by the base class's reading of `Enabled`. Accepted? Does the Gateway look a record up for a disabled CA, for example to finish a pending order? **Answered 2026-12-03: accepted (section 14); the refusal with `CaBusinessException` fixes D36. Whether the Gateway looks a record up for a disabled CA was not checked.** |
 | Q37 | Stage M5, run 2: should a 404 from the CA become "no such record" (the hook returns null, the Gateway gets `CaBusinessException` "The CA has no record …") in place of the `HttpRequestException` it is now? The old code made no such distinction. |
-| Q38 | Stage M5, run 2: the renew-or-reissue fallback still reads the record with the old wrapping and without the base class, to leave enrollment as it was until its own run. Keep that until then? |
+| Q38 | Stage M5, run 2: the renew-or-reissue fallback still reads the record with the old wrapping and without the base class, to leave enrollment as it was until its own run. Keep that until then? **Resolved 2026-12-03 (run 6): the workaround is deleted. The decision hook calls the hook `GetRecordAsync` directly, still without the base class's `GetSingleRecord` around it (the base class has already checked `Enabled` for the enrollment), and a failed read is reported by the base class as thrown (section 14, Decided under Q49 and Q34).** |
 | Q39 | Stage M5, run 3: the hook `RevokeAsync` returns nothing and the base class answers REVOKED (50) whenever it returns, so the FAILED (11) the plugin returned for a refusal without a `description` (D2, Q7) cannot be kept. The hook now throws `HttpRequestException` there, and one test case that expects 11 fails. Accept the exception (then D2 is closed and the expectation changes), or does the toolkit need a way to return a failed status from a revocation? **Answered 2026-12-03: the throw is accepted; the test now expects it.** |
 | Q40 | Stage M5, run 3: revoke on a disabled CA is refused by the base class with `CaBusinessException` and its own text, where the plugin threw `InvalidOperationException` "The CSC Global CA is in the Disabled state. Enable it to perform revocations." Two test cases expect the old type and text and fail. Accept, as for get single record (Q36)? **Answered 2026-12-03: the base class's refusal and text are accepted, for every operation; a later run may update an expectation that fails for this reason alone.** |
 | Q41 | Stage M5, run 3: the base class writes `AUDIT revoke …` lines at Information and Warning with the stored id, the serial number and the reason, through the plugin's logger. Accepted, and is the plugin's log the place for them? `CreateAuditSink` and `IAuditSink` are not documented. |
@@ -1552,3 +1731,7 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q51 | Stage M5, run 5: a null `productInfo` no longer throws `ArgumentNullException` but is ordered as type `-1`, and null product parameters are ordered with empty fields (D20). Should the hook refuse an empty product id and an empty parameter set itself? It cannot tell null from empty. **Answered 2026-12-03 for `productInfo`: the hook must refuse a null `productInfo` so that no order is sent. It does, as a FAILED result (section 14). Correction: the hook is handed a null product id, not `""`, for a null `productInfo` and for a null `ProductID`; it still cannot tell a null `productInfo` from one with a null `ProductID` and no parameters, so that request is refused too (section 14, Proposed). Still open: null product parameters with a product id (D20), and whether an empty product id should be refused.** **Answered 2026-12-03 for the request that looks the same: "refuse both". A request with no product id and no parameters is refused with FAILED and no CA call whether `productInfo` itself was null or not (section 14, Decided).** |
 | Q52 | Stage M5, run 5: the explicit `Renew` and `Reissue` types now return FAILED `Unhandled enrollment type …` where `Enroll` returned null (D15), and `AlternateSSL` or an undefined type is ordered as a new enrollment. Does the Gateway send any of these? What should the next run do with the explicit types? **Answered 2026-12-03: both are accepted (section 14): FAILED in place of null for the explicit `Renew` and `Reissue`, and `AlternateSSL` or an undefined type as a new enrollment. Whether the Gateway sends any of them was not checked; what the next run does with the explicit types is still open.** |
 | Q53 | Stage M5, run 5: the hook is not given the CSR text as the Gateway sent it, so the `csr` field is rebuilt as one line of base64 from the parsed CSR. That is the same bytes for a one-line base64 CSR and differs for PEM or line-broken input, which `Pemify` mangled (D25, Q8). Accepted? **Resolved 2026-12-03: toolkit 0.1.0-preview.9 gives the hook `EnrollContext.CsrText`, the text as the Gateway sent it. The plugin passes that on and the `csr` field is what the old code sent for every form of the text; the rebuilding is deleted (section 14, no longer a change). In what form the Gateway sends the CSR is still Q8.** |
+| Q54 | Stage M5, run 6: the base class asks `ResolveRenewOrReissueAsync` for the decision before it checks the product id, the CSR and the subject, and the decision needs the custom fields call, the Gateway's request id and the record at the CA. A `RenewOrReissue` request with a prior serial number that the base class then refuses has therefore caused up to two reads at the CA (no order). Accepted, or should the toolkit decide after its checks, or hand the hook the CSR and subject? Keeping "no call before a refusal" in the plugin would mean repeating the base class's checks there. |
+| Q55 | Stage M5, run 6: the decision hook is handed no request context and nothing it finds can be passed to `RenewAsync` or `ReissueAsync`. The plugin carries the custom fields and its step summary from one hook to the other in an `AsyncLocal`, which relies on the base class calling both in one asynchronous flow (not documented; guarded by two tests, and a hook that finds no decision fails the request without ordering). Is that flow guaranteed, or should the toolkit give the decision hook the `EnrollContext` or a place for its findings? |
+| Q56 | Stage M5, run 6: the decision hook can only answer `Renew` or `Reissue` or throw, and has no flow to name a step in. So the two refusals of 6.7 are answered `Reissue` as a label and returned by `ReissueAsync` (the base class logs `treating the request as Reissue` for them), and every fault in the decision is reported as `step=resolve-kind`, not as the call that failed. Accepted? |
+| Q57 | Stage M5, run 6: `RenewAsync` and `ReissueAsync` are also called for the Gateway's explicit `Renew` and `Reissue`, which still order nothing and return FAILED `Unhandled enrollment type …` after the custom fields call (Q52). Should an explicit `Renew` now run the renewal and an explicit `Reissue` the reissue, and if so with which of the decision's lookups and refusals? |

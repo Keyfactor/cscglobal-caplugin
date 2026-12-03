@@ -27,23 +27,17 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
 /// <summary>
 ///     The CSC Global plugin on the toolkit's <see cref="CAPluginBase{TConfig}" />. Stage M5 moves it one operation
-///     at a time: connection validation, ping, get single record, revoke, synchronize and new enrollment run in the
-///     base class and reach the hooks <see cref="ValidateAsync" />, <see cref="PingAsync" />,
-///     <see cref="GetRecordAsync" />, <see cref="RevokeAsync" />, <see cref="ListCertificatesAsync" /> and
-///     <see cref="EnrollNewAsync" />. Every other operation is still the plugin's own code, marked "moved in a later
-///     M5 run".
+///     at a time: connection validation, ping, get single record, revoke, synchronize and enrollment (new, renewal,
+///     reissue and the decision between the last two) run in the base class and reach the hooks
+///     <see cref="ValidateAsync" />, <see cref="PingAsync" />, <see cref="GetRecordAsync" />,
+///     <see cref="RevokeAsync" />, <see cref="ListCertificatesAsync" />, <see cref="EnrollNewAsync" />,
+///     <see cref="ResolveRenewOrReissueAsync" />, <see cref="RenewAsync" /> and <see cref="ReissueAsync" />. Every
+///     other operation is still the plugin's own code, marked "moved in a later M5 run".
 /// </summary>
 /// <remarks>
-///     <para>
-///         The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
-///         Naming the interface again here makes the Gateway call the plugin's own method for an operation not yet
-///         moved, in place of the base class's.
-///     </para>
-///     <para>
-///         <c>Enroll</c> is one Gateway method for new enrollment, renewal and reissue, so it is the base class's
-///         for all three. Renewal, reissue and the decision between them are not moved yet: the base class's hooks
-///         for them hand the request to the plugin's own code (<see cref="RenewOrReissueAsItWasAsync" />).
-///     </para>
+///     The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
+///     Naming the interface again here makes the Gateway call the plugin's own method for an operation not yet
+///     moved, in place of the base class's.
 /// </remarks>
 public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
 {
@@ -58,8 +52,8 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     private IReadOnlySet<string> _suppliedSettings = new HashSet<string>(StringComparer.Ordinal);
     private IReadOnlyList<string> _refusedSettings = Array.Empty<string>();
 
-    // moved in a later M5 run: the Gateway's certificate reader, as renewal and reissue read it. The base class
-    // keeps the reader Initialize was given, which is never null, and refuses an enrollment before Initialize.
+    // The Gateway's certificate reader, as renewal and reissue read it. The base class keeps the reader Initialize
+    // was given, which is never null, and refuses an enrollment before Initialize.
     private ICertificateDataReader GatewayCertificates =>
         CertificateData ?? throw new InvalidOperationException("The plugin has not been initialized.");
 
@@ -248,30 +242,6 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
             // INITIALIZED (20) for the CA's "Initial" and INPROCESS (30) for its "Pending".
             GatewayStatusCode = status == CertStatus.Pending ? statusNumber : null
         };
-    }
-
-    /// <summary>
-    ///     moved in a later M5 run, with the renew-or-reissue decision. The fallback of that decision has always read
-    ///     the record at the CA for a revocation date, which the record never carried (defect D10): the answer is
-    ///     null unless the read fails, and a failed read fails the enrollment with the text below (defect D11).
-    /// </summary>
-    /// <remarks>
-    ///     It reads the record as the hook does, without the base class around it, so that enrollment, which is not
-    ///     moved yet, answers as it did: the base class would refuse the read by its own view of Enabled and would
-    ///     let the failure through under another text.
-    /// </remarks>
-    private async Task<DateTime?> FallbackRevocationDateAsync(string storedId)
-    {
-        try
-        {
-            await GetRecordAsync(_connection, storedId, CancellationToken.None);
-            return null;
-        }
-        catch (Exception e)
-        {
-            Logger.LogError(e, "Error occurred getting single cert for CA request ID {CaRequestID}: {Message}", storedId, e.Message);
-            throw new Exception($"Error Occurred getting single cert {e.Message}");
-        }
     }
 
     /// <summary>
@@ -533,244 +503,322 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
         ctx.San as Dictionary<string, string[]> ?? new Dictionary<string, string[]>(ctx.San);
 
     /// <summary>
-    ///     moved in a later M5 run. The decision between a renewal and a reissue is still made where it always was,
-    ///     inside <see cref="RenewOrReissueAsItWasAsync" />, after the custom fields call. The base class wants an
-    ///     answer before it calls a hook; the answer given here is only a label, and both hooks run the same code.
+    ///     What <see cref="ResolveRenewOrReissueAsync" /> found for one request, for <see cref="RenewAsync" /> or
+    ///     <see cref="ReissueAsync" /> to go on from: the custom fields it read at the CA, and the plugin's own step
+    ///     summary with the steps of the decision in it.
     /// </summary>
+    private sealed class RenewOrReissueDecision
+    {
+        /// <summary>The CA's custom fields, read before the decision as they always were.</summary>
+        public List<GetCustomField> CustomFields = new();
+
+        /// <summary>
+        ///     The plugin's step summary, begun with the first lookup. Null when the request carried no prior
+        ///     certificate serial number, so that nothing was looked up.
+        /// </summary>
+        public Flow? Flow;
+
+        /// <summary>The status message of the refusal, when the lookups found nothing to renew or reissue.</summary>
+        public string? Refusal;
+
+        /// <summary>Set once a hook has taken the decision over; it serves one request.</summary>
+        public bool Taken;
+    }
+
+    // The decision hook is handed no request context and can only answer Renew or Reissue, so what it found is
+    // kept here for the hook the base class calls next for the same request, in the same asynchronous flow.
+    private readonly AsyncLocal<RenewOrReissueDecision?> _renewOrReissueDecision = new();
+
+    /// <summary>
+    ///     The decision between a renewal and a reissue, for a request the Gateway sent as RenewOrReissue: the base
+    ///     class calls this hook before <see cref="RenewAsync" /> or <see cref="ReissueAsync" />. See
+    ///     <see cref="DecideRenewOrReissueAsync" />.
+    /// </summary>
+    /// <remarks>
+    ///     Not an async method: a value given to an <see cref="AsyncLocal{T}" /> inside an async method is gone
+    ///     when that method returns, and the hook called next has to find it.
+    /// </remarks>
     protected override Task<EnrollmentKind> ResolveRenewOrReissueAsync(CscGlobalConfig config, string? productId,
         IReadOnlyDictionary<string, string> productParameters, CancellationToken ct)
     {
-        return Task.FromResult(EnrollmentKind.Reissue);
+        var decision = new RenewOrReissueDecision();
+        _renewOrReissueDecision.Value = decision;
+        return DecideRenewOrReissueAsync(decision, config, productParameters, ct);
     }
-
-    // moved in a later M5 run
-    protected override Task<EnrollOutcome> RenewAsync(EnrollContext<CscGlobalConfig> ctx, CancellationToken ct) =>
-        RenewOrReissueAsItWasAsync(ctx);
-
-    // moved in a later M5 run
-    protected override Task<EnrollOutcome> ReissueAsync(EnrollContext<CscGlobalConfig> ctx, CancellationToken ct) =>
-        RenewOrReissueAsItWasAsync(ctx);
 
     /// <summary>
-    ///     moved in a later M5 run. Hands the request to the plugin's own renew-or-reissue code, unchanged, under the
-    ///     enrollment type the Gateway sent, and turns its answer into the base class's.
+    ///     Decides by the CSC order of the previous certificate, with the lookups the plugin has always made, in
+    ///     the order it made them: <c>GET /admin/customfields</c>, the Gateway's request id for the prior serial
+    ///     number, <c>GET /tls/certificate/{UUID}</c> for the order date, and, when that gives no date, the
+    ///     Gateway's expiry for the request id.
     /// </summary>
     /// <remarks>
-    ///     The hooks are also called for the Gateway's explicit Renew and Reissue, which the plugin has never
-    ///     handled. <see cref="EnrollContext{TConfig}.RequestedKind" /> tells the two cases apart: it is what the
-    ///     Gateway sent, before <see cref="ResolveRenewOrReissueAsync" /> put its label on the request.
+    ///     <para>
+    ///         A request without a prior serial number has nothing to decide by. Nothing is looked up for it and
+    ///         the answer is only a label: <see cref="ReissueAsync" /> refuses it, after the custom fields call,
+    ///         as it was always refused. The same label is answered when the Gateway holds no request for the
+    ///         serial number; the refusal is then already written, with the steps that led to it.
+    ///     </para>
+    ///     <para>
+    ///         The base class calls this hook before it has checked the product id, the CSR and the subject, so
+    ///         for a request with a prior serial number these lookups are made also when the base class then
+    ///         refuses the request.
+    ///     </para>
     /// </remarks>
-    private async Task<EnrollOutcome> RenewOrReissueAsItWasAsync(EnrollContext<CscGlobalConfig> ctx)
+    private async Task<EnrollmentKind> DecideRenewOrReissueAsync(RenewOrReissueDecision decision,
+        CscGlobalConfig config, IReadOnlyDictionary<string, string> productParameters, CancellationToken ct)
     {
-        var enrollmentType = ctx.RequestedKind switch
+        var priorSn = "";
+        if (productParameters.TryGetValue("PriorCertSN", out var suppliedSn))
         {
-            EnrollmentKind.RenewOrReissue => EnrollmentType.RenewOrReissue,
-            EnrollmentKind.Renew => EnrollmentType.Renew,
-            _ => EnrollmentType.Reissue
-        };
+            priorSn = suppliedSn ?? "";
+            Logger.LogDebug($"Prior cert sn: {priorSn}");
+        }
 
-        var productInfo = ProductInfoFrom(ctx);
-        var result = await EnrollRenewOrReissue(ctx.CsrText, SanFrom(ctx), productInfo, enrollmentType);
+        if (string.IsNullOrEmpty(priorSn))
+            return EnrollmentKind.Reissue;
 
-        // The Gateway was handed null for an explicit Renew or Reissue (baseline D15). A hook cannot answer null:
-        // the base class fails on it with a NullReferenceException.
-        return result == null
-            ? EnrollOutcome.Failed($"Unhandled enrollment type {enrollmentType} for product {productInfo.ProductID}")
-            : OutcomeFrom(result);
-    }
-
-    // moved in a later M5 run: what Enroll did for every enrollment type but New, as it was. The base class has
-    // refused a disabled CA before this runs, so the plugin's own check of Enabled is gone from it.
-    private async Task<EnrollmentResult?> EnrollRenewOrReissue(string csr, Dictionary<string, string[]> san,
-        EnrollmentProductInfo productInfo, EnrollmentType enrollmentType)
-    {
-        Logger.MethodEntry(LogLevel.Debug);
-        Logger.LogInformation($"Starting Enroll for product {productInfo.ProductID}, enrollment type {enrollmentType}");
-        using var flow = FlowLogger.Begin(Logger, "Enroll");
-
+        var flow = FlowLogger.Begin(Logger, "Enroll");
         try
         {
-            var priorSn = "";
-            ReissueRequest reissueRequest;
-            RenewalRequest renewRequest;
-            var productParameters = productInfo.ProductParameters ?? new Dictionary<string, string>();
-            if (productParameters.ContainsKey("PriorCertSN"))
+            decision.CustomFields = await flow.StepAsync("SubmitGetCustomFields", () => CscGlobalClient.SubmitGetCustomFields(ct));
+
+            flow.Branch("Renew Or Reissue");
+            var order_id = await GatewayCertificates.GetRequestIDBySerialNumber(priorSn);
+            if (string.IsNullOrEmpty(order_id))
             {
-                productParameters.TryGetValue("PriorCertSN", out priorSn);
-                priorSn ??= "";
-                Logger.LogDebug($"Prior cert sn: {priorSn}");
+                Logger.LogWarning($"Could not find a Keyfactor request ID for prior certificate serial number {priorSn}");
+                flow.FailStep("Renew Or Reissue", $"No request ID found for prior certificate serial number {priorSn}");
+                flow.EndBranch();
+                decision.Refusal = $"{flow.DetailedSummary()}\n\nCannot renew or reissue: no prior request found for serial number {priorSn}.";
+                decision.Flow = flow;
+                return EnrollmentKind.Reissue;
             }
 
-            string uUId;
-            var customFields = await flow.StepAsync("SubmitGetCustomFields", () => CscGlobalClient.SubmitGetCustomFields(CancellationToken.None));
-
-            switch (enrollmentType)
+            // Determine renew vs reissue based on the CSC order's actual expiry window,
+            // not the certificate's own validity period - CSC's order is a fixed 1-year
+            // paid subscription that can cover multiple shorter-lived certs (e.g. ~200
+            // days), so basing this on the cert's own expiration would trigger a paid
+            // Renewal months before the order itself is actually due to expire.
+            var renewal = false;
+            try
             {
-                case EnrollmentType.RenewOrReissue:
-                    flow.Branch("Renew Or Reissue");
-                    if (string.IsNullOrEmpty(priorSn))
-                    {
-                        Logger.LogWarning($"Renew/Reissue requested for product {productInfo.ProductID} but no prior certificate serial number was supplied");
-                        flow.FailStep("Renew Or Reissue", "Missing prior certificate serial number");
-                        flow.EndBranch();
-                        return new EnrollmentResult
-                        {
-                            Status = (int)EndEntityStatus.FAILED,
-                            StatusMessage = $"{flow.DetailedSummary()}\n\nCannot renew or reissue: no prior certificate serial number was supplied."
-                        };
-                    }
+                var liveCert = await flow.StepAsync("FetchLiveCertForDecision",
+                    () => CscGlobalClient.SubmitGetCertificateAsync(StoredRequestId.ReadUuid(order_id), ct));
 
-                    var order_id = await GatewayCertificates.GetRequestIDBySerialNumber(priorSn);
-                    if (string.IsNullOrEmpty(order_id))
-                    {
-                        Logger.LogWarning($"Could not find a Keyfactor request ID for prior certificate serial number {priorSn}");
-                        flow.FailStep("Renew Or Reissue", $"No request ID found for prior certificate serial number {priorSn}");
-                        flow.EndBranch();
-                        return new EnrollmentResult
-                        {
-                            Status = (int)EndEntityStatus.FAILED,
-                            StatusMessage = $"{flow.DetailedSummary()}\n\nCannot renew or reissue: no prior request found for serial number {priorSn}."
-                        };
-                    }
-
-                    // Determine renew vs reissue based on the CSC order's actual expiry window,
-                    // not the certificate's own validity period - CSC's order is a fixed 1-year
-                    // paid subscription that can cover multiple shorter-lived certs (e.g. ~200
-                    // days), so basing this on the cert's own expiration would trigger a paid
-                    // Renewal months before the order itself is actually due to expire.
-                    var renewal = false;
-                    try
-                    {
-                        var liveCert = await flow.StepAsync("FetchLiveCertForDecision",
-                            () => CscGlobalClient.SubmitGetCertificateAsync(StoredRequestId.ReadUuid(order_id), CancellationToken.None));
-
-                        if (liveCert != null && DateTime.TryParse(liveCert.OrderDate, out var orderDate))
-                        {
-                            var orderExpiry = orderDate.AddYears(1);
-                            var daysUntilOrderExpiry = (orderExpiry - DateTime.UtcNow).TotalDays;
-                            renewal = daysUntilOrderExpiry <= RenewalWindowDays;
-                            flow.Step("DetermineRenewOrReissue",
-                                $"orderDate={liveCert.OrderDate}, orderExpiry={orderExpiry:dd-MMM-yyyy}, daysRemaining={(int)daysUntilOrderExpiry}, renewalWindow={RenewalWindowDays}, isRenewal={renewal}");
-                        }
-                        else
-                        {
-                            flow.Skip("FetchLiveCertForDecision", "orderDate unavailable, falling back to cert expiry");
-                            var fallbackExpirationDate = GatewayCertificates.GetExpirationDateByRequestId(order_id)
-                                ?? await FallbackRevocationDateAsync(order_id);
-                            renewal = fallbackExpirationDate < DateTime.Now;
-                            flow.Step("DetermineRenewOrReissue",
-                                $"fallback expiry check: expirationDate={fallbackExpirationDate?.ToString("o") ?? "(null)"}, isRenewal={renewal}");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        flow.FailStep("FetchLiveCertForDecision", $"falling back to cert expiry: {ex.Message}");
-                        Logger.LogWarning(ex, "RenewOrReissue: failed to fetch live cert for order decision, falling back to cert expiry.");
-                        var fallbackExpirationDate = GatewayCertificates.GetExpirationDateByRequestId(order_id)
-                            ?? await FallbackRevocationDateAsync(order_id);
-                        renewal = fallbackExpirationDate < DateTime.Now;
-                        flow.Step("DetermineRenewOrReissue",
-                            $"fallback expiry check: expirationDate={fallbackExpirationDate?.ToString("o") ?? "(null)"}, isRenewal={renewal}");
-                    }
-
-                    if (renewal)
-                    {
-                        //One click won't work for this implementation b/c we are missing enrollment params
-                        if (productParameters.ContainsKey("Applicant Last Name"))
-                        {
-                            //priorCert = _certificateDataReader.get(
-                            //DataConversion.HexToBytes(productInfo.ProductParameters["PriorCertSN"]));
-                            //uUId = priorCert.CARequestID.Substring(0, 36); //uUId is a GUID
-                            // The stored id goes to the CA as it is, not read down to its UUID as for a reissue
-                            // or a revoke (defect D17, kept).
-                            uUId = await GatewayCertificates.GetRequestIDBySerialNumber(
-                                productParameters.GetValueOrDefault("PriorCertSN", ""));
-                            Logger.LogTrace($"Renew uUId: {uUId}");
-                            renewRequest = _requestManager.GetRenewalRequest(productInfo, uUId, csr, san, customFields);
-                            var renewResponse = await flow.StepAsync("SubmitRenewal",
-                                () => CscGlobalClient.SubmitRenewalAsync(renewRequest, CancellationToken.None));
-                            Logger.LogTrace("Renewal Response: {Summary}",
-                                DescribeResponse(renewResponse));
-                            flow.EndBranch();
-                            var renewResult = _requestManager.GetRenewResponse(renewResponse);
-                            AttachFlowSummary(renewResult, flow);
-                            LogEnrollmentOutcome(renewResult, "Renewal");
-                            Logger.MethodExit(LogLevel.Debug);
-                            return renewResult;
-                        }
-
-                        Logger.LogWarning($"One click renew is not available for product {productInfo.ProductID}; missing required enrollment parameters");
-                        flow.FailStep("Renewal", "One click renew is not available; missing Applicant Last Name");
-                        flow.EndBranch();
-                        return new EnrollmentResult
-                        {
-                            Status = (int)EndEntityStatus.FAILED,
-                            StatusMessage =
-                                $"{flow.DetailedSummary()}\n\nOne click Renew Is Not Available for this Certificate Type.  Use the configure button instead."
-                        };
-                    }
-
-                    //One click won't work for this implementation b/c we are missing enrollment params
-                    if (productParameters.ContainsKey("Applicant Last Name"))
-                    {
-                        var requestid = await GatewayCertificates.GetRequestIDBySerialNumber(
-                            productParameters.GetValueOrDefault("PriorCertSN", ""));
-                        if (!StoredRequestId.TryReadUuid(requestid, out uUId))
-                        {
-                            Logger.LogWarning($"Could not find a valid Keyfactor request ID for prior certificate serial number for product {productInfo.ProductID}");
-                            flow.FailStep("Reissue", "No valid request ID found for prior certificate serial number");
-                            flow.EndBranch();
-                            return new EnrollmentResult
-                            {
-                                Status = (int)EndEntityStatus.FAILED,
-                                StatusMessage = $"{flow.DetailedSummary()}\n\nCannot reissue: no prior request found for the supplied certificate serial number."
-                            };
-                        }
-
-                        Logger.LogTrace($"Reissue uUId: {uUId}");
-
-                        reissueRequest = _requestManager.GetReissueRequest(productInfo, uUId, csr, san, customFields);
-                        var reissueResponse = await flow.StepAsync("SubmitReissue",
-                            () => CscGlobalClient.SubmitReissueAsync(reissueRequest, CancellationToken.None));
-                        Logger.LogTrace("Reissue Response: {Summary}",
-                            DescribeResponse(reissueResponse));
-                        flow.EndBranch();
-                        var reissueResult = _requestManager.GetReIssueResult(reissueResponse);
-                        AttachFlowSummary(reissueResult, flow);
-                        LogEnrollmentOutcome(reissueResult, "Reissue");
-                        Logger.MethodExit(LogLevel.Debug);
-                        return reissueResult;
-                    }
-
-                    Logger.LogWarning($"One click reissue is not available for product {productInfo.ProductID}; missing required enrollment parameters");
-                    flow.FailStep("Reissue", "One click reissue is not available; missing Applicant Last Name");
-                    flow.EndBranch();
-                    return new EnrollmentResult
-                    {
-                        Status = (int)EndEntityStatus.FAILED,
-                        StatusMessage =
-                            $"{flow.DetailedSummary()}\n\nOne click Reissue Is Not Available for this Certificate Type.  Use the configure button instead."
-                    };
+                if (liveCert != null && DateTime.TryParse(liveCert.OrderDate, out var orderDate))
+                {
+                    var orderExpiry = orderDate.AddYears(1);
+                    var daysUntilOrderExpiry = (orderExpiry - DateTime.UtcNow).TotalDays;
+                    renewal = daysUntilOrderExpiry <= RenewalWindowDays;
+                    flow.Step("DetermineRenewOrReissue",
+                        $"orderDate={liveCert.OrderDate}, orderExpiry={orderExpiry:dd-MMM-yyyy}, daysRemaining={(int)daysUntilOrderExpiry}, renewalWindow={RenewalWindowDays}, isRenewal={renewal}");
+                }
+                else
+                {
+                    flow.Skip("FetchLiveCertForDecision", "orderDate unavailable, falling back to cert expiry");
+                    var fallbackExpirationDate = await FallbackExpirationDateAsync(config, order_id, ct);
+                    renewal = fallbackExpirationDate < DateTime.Now;
+                    flow.Step("DetermineRenewOrReissue",
+                        $"fallback expiry check: expirationDate={fallbackExpirationDate?.ToString("o") ?? "(null)"}, isRenewal={renewal}");
+                }
+            }
+            catch (Exception ex)
+            {
+                // The plugin's own rule, not error handling the base class does: a lookup at the CA that fails
+                // does not fail the request, the decision falls back to the Gateway's expiry.
+                flow.FailStep("FetchLiveCertForDecision", $"falling back to cert expiry: {ex.Message}");
+                Logger.LogWarning(ex, "RenewOrReissue: failed to fetch live cert for order decision, falling back to cert expiry.");
+                var fallbackExpirationDate = await FallbackExpirationDateAsync(config, order_id, ct);
+                renewal = fallbackExpirationDate < DateTime.Now;
+                flow.Step("DetermineRenewOrReissue",
+                    $"fallback expiry check: expirationDate={fallbackExpirationDate?.ToString("o") ?? "(null)"}, isRenewal={renewal}");
             }
 
-            Logger.LogWarning($"Unhandled enrollment type {enrollmentType} for product {productInfo.ProductID}");
-            Logger.MethodExit(LogLevel.Debug);
-            return null;
+            decision.Flow = flow;
+            return renewal ? EnrollmentKind.Renew : EnrollmentKind.Reissue;
         }
-        catch (Exception e)
+        catch
         {
-            // Log the full exception (with stack trace) for diagnostics, but keep the
-            // user-facing StatusMessage to just the exception's message - the flow summary
-            // already shows which step failed, so the stack trace would only add noise.
-            Logger.LogError(e, $"Enroll failed for product {productInfo.ProductID}: {LogHandler.FlattenException(e)}");
-            flow.FailStep("Enroll", e.Message);
-            Logger.MethodExit(LogLevel.Debug);
-            return new EnrollmentResult
-            {
-                Status = (int)EndEntityStatus.FAILED,
-                StatusMessage = $"{flow.DetailedSummary()}\n\nEnrollment failed: {e.Message}"
-            };
+            // The flow goes on in the hook called next only when a decision is handed on.
+            flow.Dispose();
+            throw;
         }
+    }
+
+    /// <summary>
+    ///     The expiry the decision falls back to: the Gateway's, for the stored id as it is. When the Gateway has
+    ///     none the record is read at the CA for a revocation date, which the record has never carried (defect
+    ///     D10): the read is one more <c>GET /tls/certificate/{UUID}</c> and the answer is null unless the read
+    ///     fails, which fails the request (defect D11).
+    /// </summary>
+    private async Task<DateTime?> FallbackExpirationDateAsync(CscGlobalConfig config, string storedId,
+        CancellationToken ct)
+    {
+        return GatewayCertificates.GetExpirationDateByRequestId(storedId)
+               ?? (await GetRecordAsync(config, storedId, ct))?.RevocationDate?.LocalDateTime;
+    }
+
+    /// <summary>
+    ///     The decision <see cref="ResolveRenewOrReissueAsync" /> made for the request this hook was called for.
+    ///     When there is none the request fails and no order is sent: an order is never placed on a guess.
+    /// </summary>
+    private RenewOrReissueDecision TakeDecision()
+    {
+        var decision = _renewOrReissueDecision.Value;
+        if (decision == null || decision.Taken)
+            throw new InvalidOperationException(
+                "The decision between a renewal and a reissue did not reach the hook that acts on it. No order was sent to the CA.");
+        decision.Taken = true;
+        return decision;
+    }
+
+    /// <summary>
+    ///     Renewal: the base class's <c>Enroll</c> calls this hook when <see cref="ResolveRenewOrReissueAsync" />
+    ///     answered Renew. One <c>POST /tls/renewal</c>, sent once, after the lookups of the decision.
+    /// </summary>
+    /// <remarks>
+    ///     The hook is also called for the Gateway's explicit Renew, which the plugin has never handled:
+    ///     <see cref="ExplicitRenewOrReissueAsync" />. <see cref="EnrollContext{TConfig}.RequestedKind" /> tells the
+    ///     two apart.
+    /// </remarks>
+    protected override async Task<EnrollOutcome> RenewAsync(EnrollContext<CscGlobalConfig> ctx, CancellationToken ct)
+    {
+        if (ctx.RequestedKind != EnrollmentKind.RenewOrReissue)
+            return await ExplicitRenewOrReissueAsync(ctx, EnrollmentType.Renew, ct);
+
+        var decision = TakeDecision();
+        using var flow = decision.Flow ?? throw new InvalidOperationException(
+            "A renewal was decided without the lookups it is decided by. No order was sent to the CA.");
+
+        //One click won't work for this implementation b/c we are missing enrollment params
+        if (!ctx.ProductParameters.ContainsKey("Applicant Last Name"))
+        {
+            Logger.LogWarning($"One click renew is not available for product {ctx.ProductId}; missing required enrollment parameters");
+            flow.FailStep("Renewal", "One click renew is not available; missing Applicant Last Name");
+            flow.EndBranch();
+            return EnrollOutcome.Failed(
+                $"{flow.DetailedSummary()}\n\nOne click Renew Is Not Available for this Certificate Type.  Use the configure button instead.");
+        }
+
+        // The stored id goes to the CA as it is, not read down to its UUID as for a reissue
+        // or a revoke (defect D17, kept).
+        var uUId = await GatewayCertificates.GetRequestIDBySerialNumber(
+            ctx.ProductParameters.GetValueOrDefault("PriorCertSN", ""));
+        Logger.LogTrace($"Renew uUId: {uUId}");
+
+        // The CSR goes to RequestManager as the Gateway sent it, as it always did (baseline 6.6, D25).
+        var renewRequest = _requestManager.GetRenewalRequest(ProductInfoFrom(ctx), uUId, ctx.CsrText, SanFrom(ctx),
+            decision.CustomFields);
+        ctx.Flow.Step("SubmitRenewal");
+        var renewResponse = await flow.StepAsync("SubmitRenewal",
+            () => CscGlobalClient.SubmitRenewalAsync(renewRequest, ct));
+        Logger.LogTrace("Renewal Response: {Summary}", DescribeResponse(renewResponse));
+        flow.EndBranch();
+
+        var renewResult = _requestManager.GetRenewResponse(renewResponse);
+        AttachFlowSummary(renewResult, flow);
+        return OutcomeFrom(renewResult);
+    }
+
+    /// <summary>
+    ///     Reissue: the base class's <c>Enroll</c> calls this hook when <see cref="ResolveRenewOrReissueAsync" />
+    ///     answered Reissue. One <c>POST /tls/reissue</c>, sent once, after the lookups of the decision. It also
+    ///     reports the two refusals the decision could only label (see <see cref="DecideRenewOrReissueAsync" />).
+    /// </summary>
+    /// <remarks>
+    ///     The hook is also called for the Gateway's explicit Reissue, which the plugin has never handled:
+    ///     <see cref="ExplicitRenewOrReissueAsync" />.
+    /// </remarks>
+    protected override async Task<EnrollOutcome> ReissueAsync(EnrollContext<CscGlobalConfig> ctx, CancellationToken ct)
+    {
+        if (ctx.RequestedKind != EnrollmentKind.RenewOrReissue)
+            return await ExplicitRenewOrReissueAsync(ctx, EnrollmentType.Reissue, ct);
+
+        var decision = TakeDecision();
+        if (decision.Flow == null)
+            return await RefuseWithoutAPriorSerialNumberAsync(ctx, ct);
+
+        using var flow = decision.Flow;
+        if (decision.Refusal != null)
+            return EnrollOutcome.Failed(decision.Refusal);
+
+        //One click won't work for this implementation b/c we are missing enrollment params
+        if (!ctx.ProductParameters.ContainsKey("Applicant Last Name"))
+        {
+            Logger.LogWarning($"One click reissue is not available for product {ctx.ProductId}; missing required enrollment parameters");
+            flow.FailStep("Reissue", "One click reissue is not available; missing Applicant Last Name");
+            flow.EndBranch();
+            return EnrollOutcome.Failed(
+                $"{flow.DetailedSummary()}\n\nOne click Reissue Is Not Available for this Certificate Type.  Use the configure button instead.");
+        }
+
+        var requestid = await GatewayCertificates.GetRequestIDBySerialNumber(
+            ctx.ProductParameters.GetValueOrDefault("PriorCertSN", ""));
+        if (!StoredRequestId.TryReadUuid(requestid, out var uUId))
+        {
+            Logger.LogWarning($"Could not find a valid Keyfactor request ID for prior certificate serial number for product {ctx.ProductId}");
+            flow.FailStep("Reissue", "No valid request ID found for prior certificate serial number");
+            flow.EndBranch();
+            return EnrollOutcome.Failed(
+                $"{flow.DetailedSummary()}\n\nCannot reissue: no prior request found for the supplied certificate serial number.");
+        }
+
+        Logger.LogTrace($"Reissue uUId: {uUId}");
+
+        // The CSR goes to RequestManager as the Gateway sent it, as it always did (baseline 6.6, D25).
+        var reissueRequest = _requestManager.GetReissueRequest(ProductInfoFrom(ctx), uUId, ctx.CsrText, SanFrom(ctx),
+            decision.CustomFields);
+        ctx.Flow.Step("SubmitReissue");
+        var reissueResponse = await flow.StepAsync("SubmitReissue",
+            () => CscGlobalClient.SubmitReissueAsync(reissueRequest, ct));
+        Logger.LogTrace("Reissue Response: {Summary}", DescribeResponse(reissueResponse));
+        flow.EndBranch();
+
+        var reissueResult = _requestManager.GetReIssueResult(reissueResponse);
+        AttachFlowSummary(reissueResult, flow);
+        return OutcomeFrom(reissueResult);
+    }
+
+    /// <summary>
+    ///     A RenewOrReissue request without a prior certificate serial number: the custom fields call, then the
+    ///     refusal, as before. Nothing was looked up for the decision, so the call is made here, after the base
+    ///     class's checks of the product id, the CSR and the subject.
+    /// </summary>
+    private async Task<EnrollOutcome> RefuseWithoutAPriorSerialNumberAsync(EnrollContext<CscGlobalConfig> ctx,
+        CancellationToken ct)
+    {
+        using var flow = FlowLogger.Begin(Logger, "Enroll");
+
+        ctx.Flow.Step("SubmitGetCustomFields");
+        await flow.StepAsync("SubmitGetCustomFields", () => CscGlobalClient.SubmitGetCustomFields(ct));
+
+        flow.Branch("Renew Or Reissue");
+        Logger.LogWarning($"Renew/Reissue requested for product {ctx.ProductId} but no prior certificate serial number was supplied");
+        flow.FailStep("Renew Or Reissue", "Missing prior certificate serial number");
+        flow.EndBranch();
+        return EnrollOutcome.Failed(
+            $"{flow.DetailedSummary()}\n\nCannot renew or reissue: no prior certificate serial number was supplied.");
+    }
+
+    /// <summary>
+    ///     The Gateway's explicit Renew and Reissue, which the plugin has never handled (baseline D15): the custom
+    ///     fields call and no order. The Gateway was handed null for them; a hook cannot answer null, so the answer
+    ///     is a FAILED result (decided 2026-12-03, baseline Q52).
+    /// </summary>
+    private async Task<EnrollOutcome> ExplicitRenewOrReissueAsync(EnrollContext<CscGlobalConfig> ctx,
+        EnrollmentType enrollmentType, CancellationToken ct)
+    {
+        using var flow = FlowLogger.Begin(Logger, "Enroll");
+
+        if (ctx.ProductParameters.TryGetValue("PriorCertSN", out var priorSn))
+            Logger.LogDebug($"Prior cert sn: {priorSn ?? ""}");
+
+        ctx.Flow.Step("SubmitGetCustomFields");
+        await flow.StepAsync("SubmitGetCustomFields", () => CscGlobalClient.SubmitGetCustomFields(ct));
+
+        Logger.LogWarning($"Unhandled enrollment type {enrollmentType} for product {ctx.ProductId}");
+        return EnrollOutcome.Failed($"Unhandled enrollment type {enrollmentType} for product {ctx.ProductId}");
     }
 
     // What a Trace line says about a CA response: the order's identity and the CA's error, not the whole body
@@ -799,15 +847,6 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     private static string DescribeError(RegistrationError? error)
     {
         return error == null ? "error: (none)" : $"error: code={error.Code}, description={error.Description}";
-    }
-
-    private void LogEnrollmentOutcome(EnrollmentResult result, string operationName)
-    {
-        if (result == null) return;
-        if (result.Status == (int)EndEntityStatus.FAILED)
-            Logger.LogError($"{operationName} failed: {result.StatusMessage}");
-        else
-            Logger.LogInformation($"{operationName} succeeded: {result.StatusMessage}");
     }
 
     // CSC Global business-level failures (e.g. "Open order in progress") come back from

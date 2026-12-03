@@ -19,7 +19,7 @@ namespace CscGlobalCAPluginTests;
 /// <summary>
 ///     The plugin as the Gateway calls it, through <see cref="IAnyCAPlugin" />, since the class derives from the
 ///     toolkit's base class (stage M5). Connection validation, ping, get single record, revoke, synchronize and
-///     enrollment run in the base class; renewal and reissue still run the plugin's own code behind its hooks.
+///     enrollment (new, renewal, reissue and the decision between the last two) run in the base class and its hooks.
 ///     Every other operation must still reach the plugin's own method and not the base class's, which the
 ///     other tests cannot show: they call the plugin class directly. Every expectation is what the plugin did
 ///     before stage M5 (docs/migration-baseline.md, section 6), or a change section 14 records as Decided.
@@ -719,7 +719,7 @@ public class GatewayInterfaceTests
     [Theory]
     [InlineData(350, "renewal")] // ordered 350 days ago: inside the 30 days before the order ends
     [InlineData(30, "reissue")]
-    public async Task RenewOrReissue_StillDecidesAndOrdersInThePluginsOwnCode(int orderedDaysAgo, string expected)
+    public async Task RenewOrReissue_DecidesAndOrdersAsItAlwaysDid(int orderedDaysAgo, string expected)
     {
         RenewalRequest? renewal = null;
         ReissueRequest? reissue = null;
@@ -768,8 +768,11 @@ public class GatewayInterfaceTests
     }
 
     [Fact]
-    public async Task RenewOrReissue_ClientThrows_StillReturnsThePluginsOwnFailedText()
+    public async Task RenewOrReissue_ClientThrows_ReturnsTheBaseClassFailedText()
     {
+        // Decided 2026-12-03 (Q49): when a CA call throws during an enrollment of any kind, the base class's
+        // failure text replaces the plugin's step summary followed by "Enrollment failed: {message}". The custom
+        // fields call is made by the decision hook, which cannot name a step: the base class names its own.
         var client = new Mock<ICscGlobalClient>(MockBehavior.Strict);
         client.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("boom"));
 
@@ -778,8 +781,232 @@ public class GatewayInterfaceTests
 
         Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
         Assert.Null(result.EnrollmentContext);
-        AssertMessage("Flow: Enroll  [FAILED]  Total: ", "\n\nEnrollment failed: boom", result.StatusMessage);
-        Assert.Contains("  [FAIL] SubmitGetCustomFields (", result.StatusMessage);
+        Assert.Equal("operation=enroll; step=resolve-kind; code=InvalidOperationException; detail=boom", result.StatusMessage);
+    }
+
+    // ---------------------------------------------------------------------
+    // Moved in run 6: the decision between a renewal and a reissue (ResolveRenewOrReissueAsync), renewal
+    // (RenewAsync) and reissue (ReissueAsync)
+    // ---------------------------------------------------------------------
+
+    [Theory]
+    // The order is 350 days old: inside the 30 days before it ends.
+    [InlineData("order date", "GET customfields, gateway request id, GET certificate, gateway request id, POST renewal")]
+    // No order date and no expiry in the Gateway: the record is read a second time, and the answer is a reissue.
+    [InlineData("no order date", "GET customfields, gateway request id, GET certificate, gateway expiry, GET certificate, gateway request id, POST reissue")]
+    // The lookup at the CA fails and the Gateway says the certificate expired yesterday.
+    [InlineData("lookup fails", "GET customfields, gateway request id, GET certificate, gateway expiry, gateway request id, POST renewal")]
+    public async Task RenewOrReissue_MakesTheSameLookupsAndCallsInTheSameOrder(string scenario, string expected)
+    {
+        var calls = new List<string>();
+        var client = new Mock<ICscGlobalClient>(MockBehavior.Strict);
+        client.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()))
+            .Callback(() => calls.Add("GET customfields")).ReturnsAsync(new List<GetCustomField>());
+        var lookup = client.Setup(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>()))
+            .Callback(() => calls.Add("GET certificate"));
+        if (scenario == "lookup fails")
+            lookup.ThrowsAsync(new HttpRequestException("no answer"));
+        else
+            lookup.ReturnsAsync(new CertificateResponse
+            {
+                Status = "ACTIVE",
+                OrderDate = scenario == "order date" ? DateTime.UtcNow.AddDays(-350).ToString("o") : null!
+            });
+        client.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => calls.Add("POST renewal"))
+            .ReturnsAsync(new RenewalResponse { Result = new Result { CommonName = "a.example.com", Status = new Status { Uuid = "uuid-from-the-ca" } } });
+        client.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => calls.Add("POST reissue"))
+            .ReturnsAsync(new ReissueResponse { Result = new Result { CommonName = "a.example.com", Status = new Status { Uuid = "uuid-from-the-ca" } } });
+        var gateway = new Mock<ICertificateDataReader>(MockBehavior.Strict);
+        gateway.Setup(r => r.GetRequestIDBySerialNumber("ABC123"))
+            .Callback(() => calls.Add("gateway request id")).ReturnsAsync(StoredId);
+        gateway.Setup(r => r.GetExpirationDateByRequestId(StoredId))
+            .Callback(() => calls.Add("gateway expiry"))
+            .Returns(scenario == "lookup fails" ? DateTime.Now.AddDays(-1) : null);
+
+        var result = await MakePlugin(client, gateway: gateway).Enroll(Csr, "CN=a.example.com",
+            new Dictionary<string, string[]>(), RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+
+        Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result.Status);
+        Assert.Equal("uuid-from-the-ca", result.CARequestID);
+        Assert.Equal(expected, string.Join(", ", calls));
+    }
+
+    [Theory]
+    [InlineData(false, "\n\nCannot renew or reissue: no prior certificate serial number was supplied.", 0)]
+    [InlineData(true, "\n\nCannot renew or reissue: no prior request found for serial number ABC123.", 1)]
+    public async Task RenewOrReissue_NothingToDecideBy_IsRefusedAfterTheCustomFieldsCall_WithTheSameText(
+        bool withSerial, string expectedEnd, int gatewayLookups)
+    {
+        var client = ClientWithCustomFields();
+        var gateway = GatewayHolding(string.Empty);
+        var product = RenewableProduct();
+        if (!withSerial) product.ProductParameters.Remove("PriorCertSN");
+
+        var result = await MakePlugin(client, gateway: gateway).Enroll(Csr, "CN=a.example.com",
+            new Dictionary<string, string[]>(), product, RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+
+        Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
+        Assert.Null(result.CARequestID);
+        Assert.Null(result.EnrollmentContext);
+        AssertMessage("Flow: Enroll  [FAILED]  Total: ", expectedEnd, result.StatusMessage);
+        Assert.Contains("  [OK]   SubmitGetCustomFields (", result.StatusMessage);
+        Assert.Contains("  [FAIL] Renew Or Reissue - ", result.StatusMessage);
+        client.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyNoOtherCalls();
+        gateway.Verify(r => r.GetRequestIDBySerialNumber("ABC123"), Times.Exactly(gatewayLookups));
+        gateway.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(350, "SubmitRenewal", "Renewal request failed with status code 500: oops")]
+    [InlineData(30, "SubmitReissue", "Reissue request failed with status code 500: oops")]
+    public async Task RenewOrReissue_TheOrderFails_ReturnsTheBaseClassFailedTextNamingTheCall(int orderedDaysAgo,
+        string step, string reason)
+    {
+        // Decided 2026-12-03 (Q49), as for new enrollment. The order is sent once and not repeated.
+        var client = ClientWithCustomFields();
+        client.Setup(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CertificateResponse { OrderDate = DateTime.UtcNow.AddDays(-orderedDaysAgo).ToString("o") });
+        client.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException(reason));
+        client.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException(reason));
+
+        var result = await MakePlugin(client, gateway: GatewayHolding(StoredId)).Enroll(Csr, "CN=a.example.com",
+            new Dictionary<string, string[]>(), RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+
+        Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
+        Assert.Null(result.CARequestID);
+        Assert.Null(result.EnrollmentContext);
+        Assert.Equal($"operation=enroll; step={step}; code=HttpRequestException; detail={reason}", result.StatusMessage);
+        client.Verify(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()),
+            step == "SubmitRenewal" ? Times.Once : Times.Never);
+        client.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()),
+            step == "SubmitReissue" ? Times.Once : Times.Never);
+    }
+
+    [Fact]
+    public async Task RenewOrReissue_TheSecondReadOfTheRecordFails_FailsTheRequestAndOrdersNothing()
+    {
+        // The lookup at the CA fails, the Gateway has no expiry, and the read the decision falls back to fails
+        // too (baseline 6.7, step 6). The request failed before and fails now; the text is the base class's
+        // (decided 2026-12-03, Q49) and carries the reason as it was thrown (Q34).
+        var client = ClientWithCustomFields();
+        client.Setup(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("no answer"));
+
+        var result = await MakePlugin(client, gateway: GatewayHolding(StoredId)).Enroll(Csr, "CN=a.example.com",
+            new Dictionary<string, string[]>(), RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+
+        Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
+        Assert.Null(result.CARequestID);
+        Assert.Equal("operation=enroll; step=resolve-kind; code=HttpRequestException; detail=no answer", result.StatusMessage);
+        client.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        client.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData("csr", "CN=a.example.com", "CSC TrustedSecure OV", "The certificate request is not readable: ")]
+    [InlineData(null, "CN=a.example.com", "No Such Product", "Unknown product 'No Such Product'. Available products: ")]
+    [InlineData(null, "a.example.com", "CSC TrustedSecure OV", "The subject 'a.example.com' is not a valid distinguished name: ")]
+    public async Task RenewOrReissue_WithAPriorSerial_IsDecidedBeforeTheBaseClassRefusesTheRequest_AndOrdersNothing(
+        string? csr, string subject, string productId, string expectedStart)
+    {
+        // Not decided (baseline section 14, Proposed 2026-12-03). The base class asks for the decision before
+        // it checks the product id, the CSR and the subject, and the decision needs the custom fields call, the
+        // Gateway's request id and the record at the CA. A request it then refuses has therefore caused two
+        // reads at the CA. No order is sent. Without a prior serial number nothing is read
+        // (Enroll_UnreadableCsr_IsRefusedWithoutCallingTheCa and its neighbours).
+        var client = ClientWithCustomFields();
+        client.Setup(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CertificateResponse { OrderDate = DateTime.UtcNow.AddDays(-30).ToString("o") });
+        var product = RenewableProduct();
+        product.ProductID = productId;
+
+        var result = await MakePlugin(client, gateway: GatewayHolding(StoredId)).Enroll(csr ?? Csr, subject,
+            new Dictionary<string, string[]>(), product, RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+
+        Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
+        Assert.Null(result.CARequestID);
+        Assert.StartsWith(expectedStart, result.StatusMessage);
+        client.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task RenewOrReissue_Disabled_IsRefusedByTheBaseClassBeforeAnythingIsLookedUp()
+    {
+        // Decided 2026-12-03 (Q40). The base class refuses a disabled CA before it asks for the decision: the
+        // strict mocks fail the test on any call to the CA or to the Gateway's certificate reader.
+        var client = new Mock<ICscGlobalClient>(MockBehavior.Strict);
+        var gateway = new Mock<ICertificateDataReader>(MockBehavior.Strict);
+
+        var result = await MakePlugin(client, enabled: "false", gateway: gateway).Enroll(Csr, "CN=a.example.com",
+            new Dictionary<string, string[]>(), RenewableProduct(), RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+
+        Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
+        Assert.Null(result.CARequestID);
+        Assert.Equal("The CA plugin is disabled (Enabled=false). Enable it in the CA configuration.", result.StatusMessage);
+        client.VerifyNoOtherCalls();
+        gateway.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task RenewOrReissue_TwoRequestsAtOnce_EachActsOnItsOwnDecision()
+    {
+        // The decision hook and the hook that acts on it are two calls of the base class, and what the first
+        // found reaches the second per request. The first request is held at its lookup until the second request
+        // has been decided and ordered.
+        const string otherStoredId = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+        var held = new TaskCompletionSource<CertificateResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        RenewalRequest? renewal = null;
+        ReissueRequest? reissue = null;
+        var client = ClientWithCustomFields();
+        client.Setup(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>())).Returns(held.Task);
+        client.Setup(c => c.SubmitGetCertificateAsync(otherStoredId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CertificateResponse { OrderDate = DateTime.UtcNow.AddDays(-30).ToString("o") });
+        client.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<RenewalRequest, CancellationToken>((request, _) => renewal = request)
+            .ReturnsAsync(new RenewalResponse { Result = new Result { CommonName = "first.example.com", Status = new Status { Uuid = "uuid-of-the-renewal" } } });
+        client.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<ReissueRequest, CancellationToken>((request, _) => reissue = request)
+            .ReturnsAsync(new ReissueResponse { Result = new Result { CommonName = "second.example.com", Status = new Status { Uuid = "uuid-of-the-reissue" } } });
+        var gateway = GatewayHolding(StoredId);
+        gateway.Setup(r => r.GetRequestIDBySerialNumber("DEF456")).ReturnsAsync(otherStoredId);
+        var plugin = MakePlugin(client, gateway: gateway);
+        var second = RenewableProduct();
+        second.ProductParameters["PriorCertSN"] = "DEF456";
+
+        var firstResult = plugin.Enroll(Csr, "CN=a.example.com", new Dictionary<string, string[]>(), RenewableProduct(),
+            RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+        var secondResult = await plugin.Enroll(Csr, "CN=a.example.com", new Dictionary<string, string[]>(), second,
+            RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+        Assert.False(firstResult.IsCompleted);
+        held.SetResult(new CertificateResponse { OrderDate = DateTime.UtcNow.AddDays(-350).ToString("o") });
+        var first = await firstResult;
+
+        Assert.Equal("uuid-of-the-reissue", secondResult.CARequestID);
+        Assert.Equal("Reissue Successfully Submitted For second.example.com", secondResult.StatusMessage);
+        Assert.Equal(otherStoredId, reissue!.Uuid);
+        Assert.Equal("uuid-of-the-renewal", first.CARequestID);
+        Assert.Equal("Renewal Successfully Submitted For first.example.com", first.StatusMessage);
+        Assert.Equal(StoredId, renewal!.Uuid);
+        Assert.Equal(new[]
+        {
+            "Flow: Enroll", "Flow Step 01: SubmitGetCustomFields", "Flow Step 02: FetchLiveCertForDecision",
+            "Flow Step 03: DetermineRenewOrReissue", "Flow Step 04: SubmitRenewal"
+        }, first.EnrollmentContext.Keys);
+        Assert.Equal(new[]
+        {
+            "Flow: Enroll", "Flow Step 01: SubmitGetCustomFields", "Flow Step 02: FetchLiveCertForDecision",
+            "Flow Step 03: DetermineRenewOrReissue", "Flow Step 04: SubmitReissue"
+        }, secondResult.EnrollmentContext.Keys);
+        client.Verify(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
