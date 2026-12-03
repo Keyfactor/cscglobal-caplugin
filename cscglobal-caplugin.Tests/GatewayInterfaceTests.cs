@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using Keyfactor.AnyGateway.Extensions;
+using Keyfactor.CAPlugin.Toolkit.Abstractions;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
 using Keyfactor.PKI.Enums.EJBCA;
@@ -144,11 +145,23 @@ public class GatewayInterfaceTests
     }
 
     [Fact]
-    public async Task GetSingleRecord_ShortId_ThrowsThePluginsWrappedException()
+    public async Task GetSingleRecord_ShortId_ThrowsThePluginsArgumentException()
     {
+        // Moved in stage M5, run 2: the failure reaches the Gateway as the plugin's hook threw it.
         var plugin = MakePlugin();
-        var thrown = await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord("too-short"));
-        Assert.StartsWith("Error Occurred getting single cert ", thrown.Message);
+        var thrown = await Assert.ThrowsAsync<ArgumentException>(() => plugin.GetSingleRecord("too-short"));
+        Assert.StartsWith("CA request ID 'too-short' is missing or too short to contain a valid UUID", thrown.Message);
+        Assert.Equal("caRequestID", thrown.ParamName);
+    }
+
+    [Fact]
+    public async Task GetSingleRecord_Disabled_IsRefusedWithoutCallingTheCa()
+    {
+        // The strict mock fails the test on any call to the CA.
+        var plugin = MakePlugin(enabled: "false");
+        var thrown = await Assert.ThrowsAsync<CaBusinessException>(() =>
+            plugin.GetSingleRecord(Guid.NewGuid().ToString()));
+        Assert.Equal("The CA plugin is disabled (Enabled=false). Enable it in the CA configuration.", thrown.Message);
     }
 
     [Fact]

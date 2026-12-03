@@ -332,9 +332,10 @@ public class CertificateChainTests
     [Theory]
     [InlineData("")]
     [InlineData("not base64 at all !!!")]
-    public async Task GetSingleRecord_NoCertificateYet_ReturnsAnEmptyCertificate(string certificateField)
+    public async Task GetSingleRecord_NoCertificateYet_ReturnsNoCertificate(string certificateField)
     {
-        // "" is what an order without a certificate has. Text that is not base64 fails the whole lookup, as before.
+        // "" is what an order without a certificate has; the record's certificate is null since stage M5 (it was "").
+        // Text that is not base64 fails the whole lookup, as before, now with the framework's FormatException.
         var uuid = Guid.NewGuid().ToString();
         var client = new Mock<ICscGlobalClient>();
         client.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new CertificateResponse
@@ -347,17 +348,18 @@ public class CertificateChainTests
         if (certificateField.Length == 0)
         {
             var record = await plugin.GetSingleRecord(uuid);
-            Assert.Equal("", record.Certificate);
+            Assert.Null(record.Certificate);
             Assert.Equal(30, record.Status);
         }
         else
         {
-            await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord(uuid));
+            var error = await Assert.ThrowsAsync<FormatException>(() => plugin.GetSingleRecord(uuid));
+            Assert.Contains("Base-64", error.Message);
         }
     }
 
     [Fact]
-    public async Task GetSingleRecord_TextWithoutACertificate_ReturnsAnEmptyCertificate()
+    public async Task GetSingleRecord_TextWithoutACertificate_ReturnsNoCertificate()
     {
         var uuid = Guid.NewGuid().ToString();
         var client = new Mock<ICscGlobalClient>();
@@ -369,7 +371,7 @@ public class CertificateChainTests
 
         var record = await MakePlugin(client).GetSingleRecord(uuid);
 
-        Assert.Equal("", record.Certificate);
+        Assert.Null(record.Certificate);
         Assert.Equal(40, record.Status);
     }
 

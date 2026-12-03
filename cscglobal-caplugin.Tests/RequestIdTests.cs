@@ -152,15 +152,17 @@ public class RequestIdTests
     [InlineData(TooShort)]
     [InlineData("")]
     [InlineData(null)]
-    public async Task GetSingleRecord_ShortId_FailsWithTheSameTextAndNoCallToTheCa(string? stored)
+    public async Task GetSingleRecord_ShortId_FailsWithArgumentExceptionAndNoCallToTheCa(string? stored)
     {
         var client = new Mock<ICscGlobalClient>();
 
-        var error = await Assert.ThrowsAsync<Exception>(() => MakePlugin(client).GetSingleRecord(stored!));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => MakePlugin(client).GetSingleRecord(stored!));
 
+        // Since stage M5 the reason reaches the Gateway as thrown, without "Error Occurred getting single cert ".
         Assert.Equal(
-            $"Error Occurred getting single cert CA request ID '{stored}' is missing or too short to contain a valid UUID (Parameter 'caRequestID')",
+            $"CA request ID '{stored}' is missing or too short to contain a valid UUID (Parameter 'caRequestID')",
             error.Message);
+        Assert.Equal("caRequestID", error.ParamName);
         client.VerifyNoOtherCalls();
     }
 

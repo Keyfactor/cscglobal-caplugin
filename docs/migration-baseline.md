@@ -542,6 +542,61 @@ documentation, which does not describe it.
 Not observed: what the base class does when its own binding reports an error (no input is known to cause one), and
 anything against a real Gateway.
 
+### 6.15 Get single record since stage M5 (run 2)
+
+The plugin's own `GetSingleRecord` is gone. The Gateway reaches the base class's `GetSingleRecord`, which calls the
+hook `GetRecordAsync`. The hook keeps the reading of the stored id (`StoredRequestId`, section 5.1), the call to the
+CA, the decoding of the `certificate` field (ASCII, section 6.13) and the status mapping (section 7). The plugin's
+`try/catch`, its Error line and its Debug entry and exit lines are deleted. `RequestManager.MapReturnStatus` has a
+second form that also gives the toolkit's `CertStatus`; the hook sets `Status` from it and sets `GatewayStatusCode`
+only for the two kinds of waiting (20 for `Initial`, 30 for `Pending`).
+
+**Which settings the hook uses.** The hook is handed the base class's settings, bound without regard to the case of
+a setting's name. It does not use them: it asks the CA through the plugin's one client, built from the exact-case
+binding of `Initialize` (section 6.14). That keeps the address and credentials of this operation what they were (a
+setting spelled `cscglobalurl` or `apikey` is still ignored), the same as for the operations not yet moved, and keeps
+one client per configuration (section 14, Decided). What cannot be kept is the base class's own check of `Enabled`
+before the hook, which goes by its binding.
+
+**The renew-or-reissue fallback** (6.7, not moved) used to call the plugin's `GetSingleRecord`. It now calls the hook
+directly through a private method that keeps the old wrapping (`Error Occurred getting single cert …`, Error line),
+so that enrollment answers as it did; it does not go through the base class, which would apply its own `Enabled`
+check and its own failure text inside an enrollment. That method goes when the decision is moved.
+
+Everything below was observed by running the plugin through `IAnyCAPlugin` with a mocked client and a capturing
+logger; the toolkit's documentation describes none of it beyond "return null when the CA has no such record; let
+faults propagate".
+
+| Outcome (6.10) | Before | Now | Same for the Gateway? |
+|---|---|---|---|
+| Found, `ACTIVE`, with a certificate | Status 40, `CARequestID` = the UUID read, `Certificate` = base64 DER of the leaf; `ProductID`, `RevocationDate`, `RevocationReason` not set | The same, field for field (`CSR` and `OldCARequestID` null as before) | Same |
+| `REVOKED` | Status 50, certificate as above, no revocation date or reason | The same | Same |
+| `Initial` | Status 20 | Status 20, through `GatewayStatusCode` | Same |
+| `Pending` | Status 30 | Status 30, through `GatewayStatusCode` | Same |
+| Unknown status word, a word in another case, null, or a null response from the client | Status 11, Warning `Unrecognized CSC Global status '…'; mapping to FAILED`; the certificate is still returned when there is one | The same | Same |
+| Stored id longer than 36 characters (UUID then text, UUID then pipe; section 5.1) | CA asked for the UUID; record reported under the UUID (D17) | The same | Same |
+| No certificate: field `""` or null, or text in which no certificate is found | `Certificate` = `""` | **`Certificate` = null**. The hook still returns `""`; the base class hands the Gateway null | **Differs** |
+| Id null, empty or shorter than 36 | `Exception("Error Occurred getting single cert CA request ID '…' is missing or too short to contain a valid UUID (Parameter 'caRequestID')")`, no inner; no CA call | **`ArgumentException`** `CA request ID '…' is missing or too short to contain a valid UUID (Parameter 'caRequestID')`; no CA call | **Differs**: type, and the message has lost its prefix |
+| CA error, including 404 (not found) and no answer | `Exception("Error Occurred getting single cert {reason}")`, no inner (D4) | **The client's exception as thrown**: `HttpRequestException` with `{reason}` and the toolkit's `CaApiException` inside | **Differs**: type, prefix gone, inner exception kept |
+| `certificate` field that is not base64 | `Exception("Error Occurred getting single cert The input is not a valid Base-64 string…")` | **`FormatException`** with the framework's text | **Differs** |
+| `CscGlobalUrl` missing or empty | `Exception("Error Occurred getting single cert Invalid URI: The URI is empty.")` | **`UriFormatException`** `Invalid URI: The URI is empty.` | **Differs** |
+| CA disabled (`Enabled` = `false`) | Not checked: the CA was asked and the record returned (D36) | **`CaBusinessException`** `The CA plugin is disabled (Enabled=false). Enable it in the CA configuration.`; no CA call | **Differs** |
+| `enabled` = `false` in another case | Ignored; record returned | Refused as above, because the base class binds the name; enroll, revoke and synchronize still run | **Differs** |
+| Before `Initialize` | With a real client: `Exception("Error Occurred getting single cert Invalid URI: The URI is empty.")` | **`CaConfigurationException`** `The plugin has not been configured.`, logged at Error | **Differs** |
+| The hook returns null | Could not happen | Cannot happen either: the hook never returns null, a 404 is thrown by the client. A plugin that did return null would give `CaBusinessException` `The CA has no record '{id}'.` | Same |
+| Cancellation | No token; none could arrive | The base class passes a token that cannot be cancelled; the hook passes it to the client | Same |
+| Logging | Debug entry and exit lines; Trace `Keyfactor Ca Id`, `Single Cert`, `File Content`, `Cert String Content`; on failure Error `Error occurred getting single cert for CA request ID {id}: {message}` with the exception | The four Trace lines unchanged. New from the base class: Information `[get-record:{id}] begin` and `end ({n} ms)`, Debug `step fetch OK` (written before the hook runs). On failure Error `[get-record:{id}] failed in step 'fetch': {message}` with the exception and Information `end with failure`. A refusal (disabled) is Information `get-record was refused: …`. No entry and exit lines | Log only |
+
+Twelve test cases failed on the differences above and were left as they were until the changes were decided (AGENTS.md
+rule 2). On 2026-12-03 the exception types and texts, the null certificate and the refusal when disabled were Decided
+(section 14; Q34, Q35, Q36), and the expectations of those twelve cases were changed to them: the short-id, null-id,
+client-throws, no-URL and bad-base64 cases now expect the exception as thrown, without the prefix, and the cases
+without a certificate expect `Certificate` = null. One test was added for the refusal when the CA is disabled. The
+null certificate is still to be checked against a Gateway sandbox before release.
+
+Not observed: anything against a real Gateway, in particular what it does with a null certificate where it had `""`
+and with the other exception types.
+
 ---
 
 ## 7. Status words
@@ -820,7 +875,7 @@ Listed, not fixed. "Serious" marks the ones most likely to hurt in production.
 | D33 | `ValidateProductInfo` skips all checks when disabled and throws `NullReferenceException` for null product info | P:662-670 |
 | D34 | `SyncFilterDays` is not reset in `Initialize`; a malformed value keeps whatever was there before | P:77-89 |
 | D35 | `Enabled` and `DefaultPageSize` are annotated as `String`; `DefaultPageSize` does nothing; `Enabled` and `RenewalWindowDays` are missing from the manifest and README | P:690-724, IM:16-37 |
-| D36 | Get single record does not honour the disabled state | P:106-147 |
+| D36 | Get single record does not honour the disabled state. **Fixed in stage M5, run 2 (Decided 2026-12-03, section 14)** | P:106-147 |
 | D37 | A new enrollment that carries `PriorCertSN` is refused with a message that tells the user to do a new enrollment | P:375, 385-392 |
 | D38 | Renewal and reissue depend on the presence of the `Applicant Last Name` key, not on a value | P:471, 504 |
 | D39 | Machine-specific post-build step; duplicate `status` key in the manifest; stale second change log; unused exception type; end-of-life `net6.0` target with a different Keyfactor.PKI version | PROJ:15-17, IM:6-8, `Exceptions/RetryCountExceededException.cs`, PROJ:26-30 |
@@ -931,6 +986,12 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Ping before `Initialize` (stage M5, run 1). The Gateway is not known to do this | Returns | `CaConfigurationException` "The plugin has not been configured.", logged at Error | Proposed | 2026-12-03 |
 | A setting name in another case, for ping and connection validation (stage M5, run 1) | Names bind in exact case only (kept so in stage M2): `enabled` = `false` is ignored everywhere | The base class binds names without regard to case and has no switch: with `enabled` = `false` ping is skipped and connection validation is skipped, while enroll, revoke and synchronize, not yet moved, still treat the CA as enabled; `Initialize` then logs both `Configuration loaded: {… Enabled=False …}` and `CA is Enabled.` Every operation moved in a later run will bind this way | Proposed | 2026-12-03 |
 | Settings bound twice in `Initialize` (stage M5, run 1) | Once | Once by the base class and once, without logging, by the plugin in exact case, because the base class does not say which values it refused and D34 needs that. No difference in what is stored. Goes away when the last operation that reads the plugin's own copy has moved, except for D34 | Proposed | 2026-12-03 |
+| Get single record: exception on failure (stage M5, run 2; section 6.15). Twelve test cases expected the old behaviour of this row and the next; their expectations were changed when the rows were decided | Every failure was `System.Exception` with the text `Error Occurred getting single cert {reason}` and no inner exception (D4): bad id, CA error or 404, no answer, a `certificate` field that is not base64, no URL | The exception as it was thrown, with its inner exception: `ArgumentException` for an id that is null, empty or shorter than 36; `HttpRequestException` (with `CaApiException` inside) for a CA error; `FormatException`; `UriFormatException`. The text is `{reason}` without the prefix. Keeping the old type and text would need the `try/catch` the stage deletes, inside the hook. The decision also applies to revoke, enroll and synchronize when they are moved in later runs | Decided 2026-12-03 (Q34); applies also to the operations moved in later runs | 2026-12-03 |
+| Get single record: no certificate (stage M5, run 2) | `Certificate` = `""` for an order without a certificate and for text in which none is found | `Certificate` = null: the base class turns the hook's `""` into null and has no switch | Decided 2026-12-03 (Q35); **to be checked against a Gateway sandbox before release** | 2026-12-03 |
+| Get single record when the CA is disabled (stage M5, run 2; D36) | Not checked: the CA was asked and the record returned | `CaBusinessException` "The CA plugin is disabled (Enabled=false). Enable it in the CA configuration."; the CA is not asked. `Enabled` is read from the base class's binding, so `enabled` = `false` in another case refuses it too, while enroll, revoke and synchronize still run. No switch. Fixes D36 | Decided 2026-12-03 (Q36) | 2026-12-03 |
+| Get single record before `Initialize` (stage M5, run 2). The Gateway is not known to do this | Failed at the client: `Exception("Error Occurred getting single cert Invalid URI: The URI is empty.")` | `CaConfigurationException` "The plugin has not been configured.", logged at Error | Proposed | 2026-12-03 |
+| Log lines of get single record (stage M5, run 2). The Trace lines `Keyfactor Ca Id`, `Single Cert`, `File Content`, `Cert String Content` and the Warning for an unknown status word are unchanged | Debug entry and exit lines. On failure Error `Error occurred getting single cert for CA request ID {id}: {message}` with the exception | Information `[get-record:{id}] begin` and `end ({n} ms)`; Debug `step fetch OK`. On failure Error `[get-record:{id}] failed in step 'fetch': {message}` with the exception, and Information `end with failure`; the stored id is no longer in the Error line. Disabled: Information `get-record was refused: …`. Two new Information lines for every lookup | Proposed | 2026-12-03 |
+| Toolkit behaviour **not** adopted in M5 run 2; the old behaviour is kept until decided | Get single record uses the address and credentials bound in exact case, through the plugin's one client. A 404 from the CA is a failure. The renew-or-reissue fallback reads the record without an `Enabled` check and fails with `Error Occurred getting single cert {reason}` | The toolkit would: have the hook use the settings it is handed, bound without regard to case (`cscglobalurl`, `apikey` would bind); have the hook return null for a record the CA does not have, which the base class reports as `CaBusinessException` "The CA has no record '{id}'."; and, were the fallback to call the base class's `GetSingleRecord`, refuse it when disabled and fail the enrollment under the unwrapped text | Proposed | 2026-12-03 |
 
 ---
 
@@ -971,3 +1032,8 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q31 | Stage M5: the base class's `Initialize` calls no hook and does not expose which values the binder refused or which were supplied. D34 (`SyncFilterDays` keeps its earlier value) therefore needs the plugin's own second binding. When synchronize moves: keep D34 that way, or let a malformed or missing value mean 0 (5 days)? |
 | Q32 | Stage M5: the base class's `Initialize` accepts a null config provider and a null certificate reader. The plugin still throws `ArgumentNullException` first. Keep that? |
 | Q33 | Stage M5: the base class logs `Configuration loaded: {…}` with settings this plugin removed, and an Information line for every defaulted setting, at every `Initialize`; neither can be turned off. Accepted? |
+| Q34 | Stage M5, run 2: with the plugin's `try/catch` deleted, a failed get single record reaches the Gateway as the original exception (`ArgumentException`, `HttpRequestException`, `FormatException`, `UriFormatException`) and not as `Exception("Error Occurred getting single cert …")`. Twelve test cases expect the old type and text. Accept the new exceptions (then the expectations change), or must the hook rewrap, which keeps D4? Does the Gateway treat the types differently? **Answered 2026-12-03: accepted (section 14). The original exception reaches the Gateway with its cause kept, without the prefix and the plain `Exception`; the hook does not rewrap. The same applies to revoke, enroll and synchronize when they are moved. The test expectations were changed. How the Gateway treats the types was not checked.** |
+| Q35 | Stage M5, run 2: the base class gives the Gateway a null `Certificate` where the plugin gave `""` (no certificate yet, or none found in the text). Does the Gateway treat the two alike? The toolkit has no switch. **Answered 2026-12-03: null is accepted (section 14). Still to be checked against a Gateway sandbox before release.** |
+| Q36 | Stage M5, run 2: get single record is now refused when the CA is disabled (D36 goes away), by the base class's reading of `Enabled`. Accepted? Does the Gateway look a record up for a disabled CA, for example to finish a pending order? **Answered 2026-12-03: accepted (section 14); the refusal with `CaBusinessException` fixes D36. Whether the Gateway looks a record up for a disabled CA was not checked.** |
+| Q37 | Stage M5, run 2: should a 404 from the CA become "no such record" (the hook returns null, the Gateway gets `CaBusinessException` "The CA has no record …") in place of the `HttpRequestException` it is now? The old code made no such distinction. |
+| Q38 | Stage M5, run 2: the renew-or-reissue fallback still reads the record with the old wrapping and without the base class, to leave enrollment as it was until its own run. Keep that until then? |

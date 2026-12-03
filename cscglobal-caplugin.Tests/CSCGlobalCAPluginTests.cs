@@ -172,17 +172,19 @@ public class CSCGlobalCAPluginTests
     // ---------------------------------------------------------------------
 
     [Fact]
-    public async Task GetSingleRecord_ShortCaRequestId_ThrowsWrappedException()
+    public async Task GetSingleRecord_ShortCaRequestId_ThrowsArgumentException()
     {
         var plugin = MakePlugin();
-        await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord("too-short"));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => plugin.GetSingleRecord("too-short"));
+        Assert.Equal("caRequestID", error.ParamName);
     }
 
     [Fact]
-    public async Task GetSingleRecord_NullCaRequestId_ThrowsWrappedException()
+    public async Task GetSingleRecord_NullCaRequestId_ThrowsArgumentException()
     {
         var plugin = MakePlugin();
-        await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord(null!));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => plugin.GetSingleRecord(null!));
+        Assert.Equal("caRequestID", error.ParamName);
     }
 
     [Fact]
@@ -206,30 +208,36 @@ public class CSCGlobalCAPluginTests
     }
 
     [Fact]
-    public async Task GetSingleRecord_ClientThrows_WrapsException()
+    public async Task GetSingleRecord_ClientThrows_ThrowsTheClientsException()
     {
+        // Since stage M5 the failure reaches the Gateway as it was thrown, not wrapped in a plain Exception.
         var uuid = Guid.NewGuid().ToString();
+        var thrown = new InvalidOperationException("boom");
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("boom"));
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ThrowsAsync(thrown);
 
         var plugin = MakePlugin(mockClient);
-        await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord(uuid));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.GetSingleRecord(uuid));
+
+        Assert.Same(thrown, error);
     }
 
     [Fact]
     public async Task GetSingleRecord_ClientThrows_MessageNamesTheFailureItself()
     {
         // The call is awaited since stage M3. While it was blocked on, the text read
-        // "... One or more errors occurred. (boom)".
+        // "... One or more errors occurred. (boom)". Since stage M5 there is no prefix, and the cause is kept.
         var uuid = Guid.NewGuid().ToString();
+        var cause = new TimeoutException("no answer");
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("boom"));
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("boom", cause));
 
         var plugin = MakePlugin(mockClient);
-        var error = await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord(uuid));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.GetSingleRecord(uuid));
 
-        Assert.Equal("Error Occurred getting single cert boom", error.Message);
-        Assert.Null(error.InnerException); // defect D4, not fixed
+        Assert.Equal("boom", error.Message);
+        Assert.Same(cause, error.InnerException); // defect D4 is gone for this operation
     }
 
     [Fact]
@@ -238,9 +246,9 @@ public class CSCGlobalCAPluginTests
         // The real client, built from settings without a URL. Initialize does not fail; the operation does.
         var plugin = MakePlugin(connectionData: new Dictionary<string, object>());
 
-        var error = await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord(Guid.NewGuid().ToString()));
+        var error = await Assert.ThrowsAsync<UriFormatException>(() => plugin.GetSingleRecord(Guid.NewGuid().ToString()));
 
-        Assert.StartsWith("Error Occurred getting single cert Invalid URI", error.Message);
+        Assert.StartsWith("Invalid URI", error.Message);
     }
 
     // ---------------------------------------------------------------------

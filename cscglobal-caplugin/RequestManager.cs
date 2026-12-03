@@ -501,10 +501,15 @@ public class RequestManager
         .Map(CertStatus.Revoked, Revoked)
         .WithDefault(CertStatus.Failed);
 
-    public int MapReturnStatus(string? cscGlobalStatus)
+    public int MapReturnStatus(string? cscGlobalStatus) => MapReturnStatus(cscGlobalStatus, out _);
+
+    /// <summary>
+    ///     The Gateway's status number for one of the CA's status words, and in <paramref name="state" /> the
+    ///     toolkit state the word stands for, which the base class's hooks report.
+    /// </summary>
+    internal int MapReturnStatus(string? cscGlobalStatus, out CertStatus state)
     {
-        var state = Statuses.Resolve(cscGlobalStatus, out var known)
-;
+        state = Statuses.Resolve(cscGlobalStatus, out var known);
 
         // StatusMap finds a word whatever its case and with blanks around it. The plugin has only ever known the
         // four words exactly as written above, and anything else was a failure (defect D29). That stays until a

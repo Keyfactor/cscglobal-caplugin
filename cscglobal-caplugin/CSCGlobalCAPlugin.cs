@@ -27,9 +27,9 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
 /// <summary>
 ///     The CSC Global plugin on the toolkit's <see cref="CAPluginBase{TConfig}" />. Stage M5 moves it one operation
-///     at a time: connection validation and ping run in the base class and reach the hooks
-///     <see cref="ValidateAsync" /> and <see cref="PingAsync" />. Every other operation is still the plugin's own
-///     method, marked "moved in a later M5 run".
+///     at a time: connection validation, ping and get single record run in the base class and reach the hooks
+///     <see cref="ValidateAsync" />, <see cref="PingAsync" /> and <see cref="GetRecordAsync" />. Every other
+///     operation is still the plugin's own method, marked "moved in a later M5 run".
 /// </summary>
 /// <remarks>
 ///     The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
@@ -155,47 +155,71 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
         Logger.LogInformation("CSCGlobalCAPlugin initialized successfully");
     }
 
-    // moved in a later M5 run
-    public new async Task<AnyCAPluginCertificate> GetSingleRecord(string caRequestID)
+    /// <summary>
+    ///     Get single record: the base class's <c>GetSingleRecord</c> calls this hook.
+    /// </summary>
+    /// <remarks>
+    ///     The CA is asked through the plugin's one client, which is built from the settings as <see cref="Initialize" />
+    ///     bound them in exact case, and not from <paramref name="config" />, which the base class bound without
+    ///     regard to the case of a setting's name. That keeps the address and credentials this operation uses the
+    ///     same as before and the same as the operations not yet moved, and keeps one client per configuration.
+    /// </remarks>
+    protected override async Task<CaCertificateRecord?> GetRecordAsync(CscGlobalConfig config, string id,
+        CancellationToken ct)
+    {
+        // The record is reported under the UUID read from the id, not under the id as it was passed in (D17).
+        if (!StoredRequestId.TryReadUuid(id, out var keyfactorCaId))
+            throw new ArgumentException($"CA request ID '{id}' is missing or too short to contain a valid UUID", "caRequestID");
+
+        Logger.LogTrace($"Keyfactor Ca Id: {keyfactorCaId}");
+        var certificateResponse = await CscGlobalClient.SubmitGetCertificateAsync(keyfactorCaId, ct);
+
+        Logger.LogTrace("Single Cert: {Summary}", JsonApiClient.Excerpt(
+            $"uuid={certificateResponse?.Uuid}, status={certificateResponse?.Status}, certificate field of {certificateResponse?.Certificate?.Length ?? 0} character(s)"));
+
+        var fileContent =
+            Encoding.ASCII.GetString(
+                Convert.FromBase64String(certificateResponse?.Certificate ?? string.Empty));
+
+        Logger.LogTrace($"File Content: {fileContent.Length} character(s)");
+        var certData = fileContent?.Replace("\r\n", string.Empty);
+        var certString = string.Empty;
+        if (!string.IsNullOrEmpty(certData))
+            certString = GetEndEntityCertificate(certData);
+        Logger.LogTrace($"Cert String Content: {certString.Length} character(s)");
+
+        var statusNumber = _requestManager.MapReturnStatus(certificateResponse?.Status, out var status);
+        return new CaCertificateRecord
+        {
+            CaRequestId = keyfactorCaId,
+            Certificate = certString,
+            Status = status,
+            // The toolkit has one state for an order that is not issued yet; the Gateway has always been given
+            // INITIALIZED (20) for the CA's "Initial" and INPROCESS (30) for its "Pending".
+            GatewayStatusCode = status == CertStatus.Pending ? statusNumber : null
+        };
+    }
+
+    /// <summary>
+    ///     moved in a later M5 run, with the renew-or-reissue decision. The fallback of that decision has always read
+    ///     the record at the CA for a revocation date, which the record never carried (defect D10): the answer is
+    ///     null unless the read fails, and a failed read fails the enrollment with the text below (defect D11).
+    /// </summary>
+    /// <remarks>
+    ///     It reads the record as the hook does, without the base class around it, so that enrollment, which is not
+    ///     moved yet, answers as it did: the base class would refuse the read by its own view of Enabled and would
+    ///     let the failure through under another text.
+    /// </remarks>
+    private async Task<DateTime?> FallbackRevocationDateAsync(string storedId)
     {
         try
         {
-            Logger.MethodEntry(LogLevel.Debug);
-            // The record is reported under the UUID read from the id, not under the id as it was passed in (D17).
-            if (!StoredRequestId.TryReadUuid(caRequestID, out var keyfactorCaId))
-                throw new ArgumentException($"CA request ID '{caRequestID}' is missing or too short to contain a valid UUID", nameof(caRequestID));
-
-            Logger.LogTrace($"Keyfactor Ca Id: {keyfactorCaId}");
-            // The Gateway gives this operation no cancellation token.
-            var certificateResponse =
-                await CscGlobalClient.SubmitGetCertificateAsync(keyfactorCaId, CancellationToken.None);
-
-            Logger.LogTrace("Single Cert: {Summary}", JsonApiClient.Excerpt(
-                $"uuid={certificateResponse?.Uuid}, status={certificateResponse?.Status}, certificate field of {certificateResponse?.Certificate?.Length ?? 0} character(s)"));
-
-            var fileContent =
-                Encoding.ASCII.GetString(
-                    Convert.FromBase64String(certificateResponse?.Certificate ?? string.Empty));
-
-            Logger.LogTrace($"File Content: {fileContent.Length} character(s)");
-            var certData = fileContent?.Replace("\r\n", string.Empty);
-            var certString = string.Empty;
-            if (!string.IsNullOrEmpty(certData))
-                certString = GetEndEntityCertificate(certData);
-            Logger.LogTrace($"Cert String Content: {certString.Length} character(s)");
-
-            Logger.MethodExit(LogLevel.Debug);
-
-            return new AnyCAPluginCertificate
-            {
-                CARequestID = keyfactorCaId,
-                Certificate = certString,
-                Status = _requestManager.MapReturnStatus(certificateResponse?.Status)
-            };
+            await GetRecordAsync(_connection, storedId, CancellationToken.None);
+            return null;
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "Error occurred getting single cert for CA request ID {CaRequestID}: {Message}", caRequestID, e.Message);
+            Logger.LogError(e, "Error occurred getting single cert for CA request ID {CaRequestID}: {Message}", storedId, e.Message);
             throw new Exception($"Error Occurred getting single cert {e.Message}");
         }
     }
@@ -500,7 +524,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
                         {
                             flow.Skip("FetchLiveCertForDecision", "orderDate unavailable, falling back to cert expiry");
                             var fallbackExpirationDate = _certificateDataReader.GetExpirationDateByRequestId(order_id)
-                                ?? (await GetSingleRecord(order_id))?.RevocationDate;
+                                ?? await FallbackRevocationDateAsync(order_id);
                             renewal = fallbackExpirationDate < DateTime.Now;
                             flow.Step("DetermineRenewOrReissue",
                                 $"fallback expiry check: expirationDate={fallbackExpirationDate?.ToString("o") ?? "(null)"}, isRenewal={renewal}");
@@ -511,7 +535,7 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
                         flow.FailStep("FetchLiveCertForDecision", $"falling back to cert expiry: {ex.Message}");
                         Logger.LogWarning(ex, "RenewOrReissue: failed to fetch live cert for order decision, falling back to cert expiry.");
                         var fallbackExpirationDate = _certificateDataReader.GetExpirationDateByRequestId(order_id)
-                            ?? (await GetSingleRecord(order_id))?.RevocationDate;
+                            ?? await FallbackRevocationDateAsync(order_id);
                         renewal = fallbackExpirationDate < DateTime.Now;
                         flow.Step("DetermineRenewOrReissue",
                             $"fallback expiry check: expirationDate={fallbackExpirationDate?.ToString("o") ?? "(null)"}, isRenewal={renewal}");
@@ -860,27 +884,6 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
 
     // moved in a later M5 run. The base class requires the property; the Gateway is still given GetProductIds().
     public override IReadOnlyList<string> ProductIds => GetProductIds();
-
-    // moved in a later M5 run. The base class requires the hook. Nothing calls it yet: get single record, revoke
-    // and enroll are still the plugin's own methods. It hands on what GetSingleRecord answers, status number included.
-    protected override async Task<CaCertificateRecord?> GetRecordAsync(CscGlobalConfig config, string id,
-        CancellationToken ct)
-    {
-        var record = await GetSingleRecord(id);
-        return new CaCertificateRecord
-        {
-            CaRequestId = record.CARequestID,
-            Certificate = record.Certificate,
-            Status = record.Status switch
-            {
-                (int)EndEntityStatus.GENERATED => CertStatus.Issued,
-                (int)EndEntityStatus.REVOKED => CertStatus.Revoked,
-                (int)EndEntityStatus.FAILED => CertStatus.Failed,
-                _ => CertStatus.Pending
-            },
-            GatewayStatusCode = record.Status
-        };
-    }
 
     #region PRIVATE
 
