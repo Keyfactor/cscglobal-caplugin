@@ -1,0 +1,664 @@
+# Migration baseline: what the CSC Global plugin does today
+
+Written in stage M0 from the code and tests on branch `feature/toolkit-migration` (head `8b80e65`), 2026-12-03. No code
+was changed. Nothing here was checked against the real CSC Global API; the code and its tests are the only evidence.
+
+File abbreviations used for references (`P:114` means line 114 of the plugin class):
+
+| Abbrev. | File |
+|---|---|
+| P | `cscglobal-caplugin/CSCGlobalCAPlugin.cs` |
+| RM | `cscglobal-caplugin/RequestManager.cs` |
+| C | `cscglobal-caplugin/Client/CscGlobalClient.cs` |
+| K | `cscglobal-caplugin/Constants.cs` |
+| F | `cscglobal-caplugin/FlowLogger.cs` |
+| M/… | `cscglobal-caplugin/Client/Models/….cs` |
+| PROJ | `cscglobal-caplugin/CSCGlobalCAPlugin.csproj` |
+| TPROJ | `cscglobal-caplugin.Tests/CSCGlobalCAPlugin.Tests.csproj` |
+| TP | `cscglobal-caplugin.Tests/CSCGlobalCAPluginTests.cs` |
+| TRM | `cscglobal-caplugin.Tests/RequestManagerTests.cs` |
+| TC | `cscglobal-caplugin.Tests/CscGlobalClientTests.cs` |
+| TF | `cscglobal-caplugin.Tests/FlowLoggerTests.cs` |
+| IM | `integration-manifest.json` |
+
+Gateway status numbers (`Keyfactor.PKI.Enums.EJBCA.EndEntityStatus`, read from the referenced Keyfactor.PKI 8.1.1
+assembly): NEW 10, FAILED 11, INITIALIZED 20, INPROCESS 30, GENERATED 40, REVOKED 50, EXTERNALVALIDATION 90.
+
+---
+
+## 1. Build
+
+| Item | Value | Where |
+|---|---|---|
+| Plugin target frameworks | `net6.0;net8.0;net10.0` | PROJ:6 |
+| Test target framework | `net8.0` | TPROJ:4 |
+| Root namespace | `Keyfactor.Extensions.CAPlugin.CSCGlobal` | PROJ:7 |
+| Nullable / implicit usings | enabled in both projects | PROJ:9-10, TPROJ:5-6 |
+| Configurations | `Debug;Release;DebugAndPush` | PROJ:11 |
+| `CopyLocalLockFileAssemblies` | true | PROJ:8 |
+| `manifest.json` | copied to output always | PROJ:33-37 |
+| Internals visible to | `CSCGlobalCAPlugin.Tests` | `cscglobal-caplugin/AssemblyInfo.cs`:10 |
+| Gateway entry point | `CSCGlobalCAPlugin.dll`, type `Keyfactor.Extensions.CAPlugin.CSCGlobal.CSCGlobalCAPlugin` | `cscglobal-caplugin/manifest.json`:5-6 |
+
+Package references, plugin:
+
+| Package | net8.0 / net10.0 | net6.0 | Where |
+|---|---|---|---|
+| Keyfactor.AnyGateway.IAnyCAPlugin | 3.1.0 | 3.1.0 | PROJ:21, 27 |
+| Keyfactor.PKI | 8.1.1 | 6.3.0 | PROJ:22, 28 |
+| Newtonsoft.Json | 13.0.4 | 13.0.4 | PROJ:23, 29 |
+
+`Keyfactor.Logging` (`LogHandler`, used at P:17, RM:13, C:14) is not referenced directly; it arrives transitively.
+
+Package references, tests (TPROJ:13-23): Microsoft.NET.Test.Sdk 17.11.1, Moq 4.20.72, xunit 2.9.2,
+xunit.runner.visualstudio 2.8.2, coverlet.collector 6.0.2; project reference to the plugin (TPROJ:27).
+
+There is no `nuget.config`, `Directory.Packages.props`, `Directory.Build.props` or `global.json` in the repository.
+
+Machine-specific or odd:
+
+- PROJ:15-17: a post-build `Exec` that runs `PowerShell -ExecutionPolicy Bypass -File "C:\Users\mkachkaev\source\repos\scripts\SyncScriptCSC.ps1"`
+  when the configuration is `DebugAndPush`. The path is one developer's machine. The solution maps the plugin project to
+  `DebugAndPush` (`cscglobal-caplugin.sln`:26-27).
+- IM:6 and IM:8: the key `"status"` appears twice (`pilot`, then `production`).
+- IM:11: `gateway_framework` is `24.2.0`. IM:12-13: release project and directory.
+- Two change logs: `CHANGELOG.md` (root, current, v1.2.0 at the top) and `cscglobal-caplugin/CHANGELOG.md` (stale, ends at v1.1.0).
+- Directories `cscglobal-caplugin.MockData/` and `cscglobal-caplugin.MockServer/` exist on disk holding only ignored
+  `bin`/`obj` output; they are not tracked on this branch and not in the solution.
+- The toolkit packages (0.1.0-preview.2) ship `lib/net8.0` only and the Gateway package depends on
+  Keyfactor.AnyGateway.IAnyCAPlugin 3.3.0, Keyfactor.Logging 1.3.0 and Keyfactor.PKI 8.3.1 (package `.nuspec` files).
+  See open questions Q1 and Q2.
+
+---
+
+## 2. CA connection settings
+
+Names are the string values in K:12-18. Annotations come from `GetCAConnectorAnnotations` (P:686-740). "Secret" means
+`Hidden = true` in the annotation.
+
+| Name (exact) | Annotation type | Annotation default | Secret | Read at | Parsing | Missing | Malformed |
+|---|---|---|---|---|---|---|---|
+| `Enabled` | String (P:695) | `"true"` (P:694) | no | `Initialize` P:67-74; again from the passed dictionary in `ValidateCAConnectionInfo` P:632-636 and `ValidateProductInfo` P:656-660 | `bool.TryParse(value?.ToString())` | true (P:67) | `Initialize`: warning naming the raw value, stays true (P:73). The two validate methods: silently treated as true (P:632-636, 656-660) |
+| `CscGlobalUrl` | String (P:702) | `""` | no | client constructor C:40, only when the `ApiKey` key exists (C:38) | `new Uri(value.ToString())`, used as `HttpClient.BaseAddress` (C:290) | `KeyNotFoundException` from C:40 | null value: `NullReferenceException`; empty or not absolute: `UriFormatException`. No https check. All surface inside whatever operation first touches the client (P:41) |
+| `ApiKey` | String (P:709) | `""` | **yes** (P:707) | C:38, C:41 | `ToString()`; sent as header `apikey` (C:296) | Client logs an Error and stays unconfigured (C:46-49); the next call throws `NullReferenceException` because `RestClient` is null (tests TC:73-88) | Empty string is accepted and sent |
+| `BearerToken` | String (P:716) | `""` | **yes** (P:714) | C:42 | `ToString()`; sent as `Authorization: Bearer <value>` (C:295) | `KeyNotFoundException` from C:42 | null: `NullReferenceException`. Empty accepted |
+| `DefaultPageSize` | String (P:723) | `"100"` | no | **never read** (only K:16 and the annotation P:718-724) | none | no effect | no effect |
+| `SyncFilterDays` | Number (P:730) | `"5"` | no | `Initialize` P:77-89; used P:175 | `int.TryParse(value?.ToString())` | Property stays 0; synchronize then uses 5 (P:175) | Warning, property unchanged (P:87). Zero or negative: accepted by `Initialize`, replaced by 5 at P:175. The property is not reset at the start of `Initialize`, unlike the other two |
+| `RenewalWindowDays` | Number (P:737) | `"30"` | no | `Initialize` P:91-99; used P:443 | `int.TryParse(...) && > 0` (P:94) | 30 (P:91) | Not a number, zero or negative: warning, 30 (P:97; tests TP:157-167) |
+
+Other facts:
+
+- `CAConnectionData` null: the client logs an Error and stays unconfigured (C:32-36). `Initialize` itself would throw
+  `NullReferenceException` at P:68 first.
+- `Initialize` throws `ArgumentNullException` for a null config provider or a null certificate data reader (P:63-64).
+- The manifest and README list only `CscGlobalUrl`, `ApiKey`, `BearerToken`, `DefaultPageSize`, `SyncFilterDays`
+  (IM:16-37, `README.md`:85-89). `Enabled` and `RenewalWindowDays` are offered by the code but are in neither.
+- No connection setting is validated when an operator saves the CA (section 6.2).
+
+---
+
+## 3. Enrollment (template) parameters
+
+Names are the constants at K:54-65; annotations from `GetTemplateParameterAnnotations` (P:743-843). Every annotation
+has `Hidden = false` and default `string.Empty`. All are `String` except `Term`, which is `Number` (P:752). All are
+read with `GetOptionalParam` (RM:33-39): a missing key or a null `ProductParameters` gives `""`.
+
+| Name (exact) | Sent to the CA as | Where read |
+|---|---|---|
+| `Term` | `term` | RM:316, 395, 466 |
+| `Applicant First Name` | `applicantFirstName` | RM:317, 396, 467 |
+| `Applicant Last Name` | `applicantLastName`. Its **presence as a key** also gates renewal and reissue (P:471, P:504) | RM:318, 397, 468 |
+| `Applicant Email Address` | `applicantEmailAddress` | RM:319, 398, 469 |
+| `Applicant Phone` | `applicantPhoneNumber` | RM:320, 399, 470 |
+| `Domain Control Validation Method` | `domainControlValidation.methodType` and each SAN's `domainControlValidation.methodType`; compared upper-cased with `"EMAIL"` (RM:425) | RM:308, 386, 457, 415 |
+| `Organization Contact` | `organizationContact` | RM:323, 402, 473 |
+| `Business Unit` | `businessUnit` | RM:324, 403, 474 |
+| `Notification Email(s) Comma Separated` | `notifications.additionalNotificationEmails`, split on `,` without trimming; empty gives an empty list | RM:365-372 |
+| `CN DCV Email` | `domainControlValidation.emailAddress`, and the fallback for each SAN | RM:307, 385, 456, 416 |
+| `Organization Country` | `evCertificateDetails.country`, only for certificate types 3 and 7 | RM:485, RM:31, 328 |
+| `Addtl Sans Comma Separated DCV Emails` | Per-SAN `domainControlValidation.emailAddress`, only for multi-name types with method `EMAIL`; read with the constant K:65 | RM:427-435 |
+
+Parameters read but not annotated:
+
+- `PriorCertSN` (P:359-363, 375, 476-477, 506-507): the serial number of the certificate being replaced.
+- Every CSC "custom field": the labels come from the CA at enrollment (`GET /dbs/api/v2/admin/customfields`) and each
+  label is looked up as a product parameter name (RM:50-58). A field the CA marks mandatory and that is absent throws
+  (RM:60-65). These names are not known at build time.
+
+Renamed in the past (root `CHANGELOG.md`:19): `CN DCV Email (admin@boingy.com)` became `CN DCV Email`, and
+`Aplicant Pgone (+nn.nnnnnnnn)` became `Applicant Phone`. The code accepts neither old name today.
+
+---
+
+## 4. Product ids
+
+Offered (`ProductIDs.productIds`, K:23-35) and the certificate type code sent to the CA (`ProductIdToCodeMap`, RM:334-346):
+
+| Product id | Code | SANs sent (RM:28) | EV details sent (RM:31) |
+|---|---|---|---|
+| `CSC TrustedSecure OV` | 0 | no | no |
+| `CSC TrustedSecure OV Wildcard` | 1 | no | no |
+| `CSC TrustedSecure OV, Multiple Names` | 2 | yes | no |
+| `CSC TrustedSecure EV` | 3 | no | yes |
+| `CSC TrustedSecure DV` | 4 | no | no |
+| `CSC TrustedSecure DV Wildcard` | 5 | no | no |
+| `CSC TrustedSecure DV, Multiple Names` | 6 | yes | no |
+| `CSC TrustedSecure EV, Multiple Names` | 7 | yes | yes |
+| `CSC TrustedSecure OV Wildcard, Multiple Names` | 8 | yes | no |
+| `CSC TrustedSecure DV Wildcard, Multiple Names` | 9 | yes | no |
+
+Older names accepted (`legacyProductIdAliases`, K:39-49), each resolved to the canonical name first (RM:350-353):
+
+| Older name | Canonical |
+|---|---|
+| `CSC TrustedSecure Premium Certificate` | `CSC TrustedSecure OV` |
+| `CSC TrustedSecure Premium Wildcard Certificate` | `CSC TrustedSecure OV Wildcard` |
+| `CSC TrustedSecure UC Certificate` | `CSC TrustedSecure OV, Multiple Names` |
+| `CSC TrustedSecure EV Certificate` | `CSC TrustedSecure EV` |
+| `CSC TrustedSecure Domain Validated SSL` | `CSC TrustedSecure DV` |
+| `CSC Trusted Secure Domain Validated Wildcard SSL` | `CSC TrustedSecure DV Wildcard` |
+| `CSC Trusted Secure Domain Validated UC Certificate` | `CSC TrustedSecure DV, Multiple Names` |
+
+- `GetProductIds` returns the 10 canonical names followed by the 7 older names (P:846-858; test TP:641). The manifest
+  lists the same 17 (IM:88-106).
+- Matching is case-insensitive everywhere: validation P:669-673, alias dictionary K:40, code map RM:334.
+- An unknown product id at enrollment is not refused: the code is `"-1"` and the request is sent (RM:360; test TRM:380).
+- Tests: TRM:369-389 (every name to its code and optional sections), TP:945 (older name on reissue).
+
+---
+
+## 5. The request id
+
+**Format.** The CA's UUID for the certificate order, as text, expected to be 36 characters. It is the `uuid` field of
+`result.status` in the CA's enrollment, renewal and reissue responses (M/Status:21, M/Result:16) and the `uuid` field of
+a certificate record (M/CertificateResponse:15). The plugin adds nothing to it.
+
+**Built at enrollment.**
+
+| Path | Value | Where |
+|---|---|---|
+| New | `registrationResponse.Result.Status?.Uuid` | RM:182 |
+| Renewal | `renewResponse.Result.Status?.Uuid` | RM:113 |
+| Reissue | `reissueResponse.Result.Status?.Uuid` | RM:244 |
+| Any failure | not set (the renewal error path sets `Result?.Status?.Uuid`, which is always null because the client clears `Result`, RM:89, C:116) | RM:76-102, 151-176, 211-236 |
+
+The id can be null on a success result if the CA response has no `status` object (RM:182 uses `?.`).
+
+**Parsed where it is read.**
+
+| Place | Handling | Where |
+|---|---|---|
+| Get single record | Null, empty or shorter than 36: `ArgumentException` (then wrapped). Otherwise `Substring(0, 36)`; the result is reported under the **36-character prefix**, not the id passed in | P:111-114, P:137 |
+| Revoke | Same check, `Substring(0, 36)` | P:293-296 |
+| Renew-or-reissue decision | `order_id[..36]` for the CA lookup; a shorter id throws inside the inner `try` and falls into the fallback path | P:437 |
+| Renew-or-reissue fallback | The full id is passed to `GetExpirationDateByRequestId` and to `GetSingleRecord` | P:450-451, 461-462 |
+| Renewal request | The **full** id from `GetRequestIDBySerialNumber`, not trimmed to 36, becomes `uuid` | P:476-479 |
+| Reissue request | Null, empty or shorter than 36: FAILED result. Otherwise `Substring(0, 36)` becomes `uuid` | P:506-520 |
+
+Comments at P:114 and P:296 say `todo fix to use pipe delimiter`. No code writes or reads a pipe. Whether any released
+version stored an id longer than 36 characters is not shown by the code (open question Q5).
+
+**What synchronization reports.** `CARequestID = $"{Uuid}"`: the full `uuid` from the list response, or an empty string
+when it is null (P:248). No truncation.
+
+---
+
+## 6. Operations
+
+Common to all: the client is created anew, with a new `HttpClient`, **every time** the `CscGlobalClient` property is
+read (P:36-41, C:286-298). Tests replace `ClientFactory` (TP:39-40).
+
+### 6.1 Initialize (P:60-103)
+
+- CA calls: none.
+- Stores the config provider and the certificate data reader; parses `Enabled`, `SyncFilterDays`, `RenewalWindowDays`
+  (section 2).
+- Thrown: `ArgumentNullException` for either null argument (P:63-64). Nothing else is caught.
+- Logged: Information `CA is Enabled|Disabled.` (P:75), Information `CSCGlobalCAPlugin initialized successfully` (P:101).
+- Tests: TP:69-167.
+
+### 6.2 Validate connection (`ValidateCAConnectionInfo`, P:624-646)
+
+- CA calls: **none**. No setting is checked for presence or shape.
+- Reads `Enabled` from the dictionary passed in; when false logs a Warning and returns (P:638-643).
+- Returns normally in every case, including a null dictionary (tests TP:1072-1090).
+
+### 6.3 Validate product (`ValidateProductInfo`, P:649-683)
+
+- CA calls: none.
+- `Enabled` false in the passed dictionary: Warning, return, **no validation** even for an unknown product (P:662-667; test TP:1122).
+- Product id found in the canonical list (case-insensitive) or the alias dictionary: Information, return (P:669-681).
+- Otherwise: Error logged and `ArgumentException("Cannot find {ProductID}", "ProductId")` thrown (P:675-679; test TP:1107).
+- A null `productInfo` throws `NullReferenceException` at P:669-670. Template parameters are not validated.
+
+### 6.4 Ping (P:599-621)
+
+- CA calls: **none**.
+- Disabled: Warning, return (P:603-608). Enabled: logs Information `Ping request received` (P:612) and returns.
+- The `try/catch` at P:610-618 wraps only a log call; it cannot be reached in practice.
+
+### 6.5 Enroll: common entry (P:332-564)
+
+1. `productInfo` null: `ArgumentNullException` **thrown**, before the `try` (P:335; test TP:499).
+2. Disabled: FAILED (11) returned, message `{flow summary}\n\nThe CSC Global CA is in the Disabled state. Enable it to perform enrollments.`
+   No CA call (P:341-350; test TP:507).
+3. `PriorCertSN` is read from the product parameters when present (P:359-364).
+4. **CA call 1, always:** `GET /dbs/api/v2/admin/customfields` (P:367, C:202). It is made before any other check.
+5. Dispatch on `enrollmentType` (P:369): `New` (6.6), `RenewOrReissue` (6.7 to 6.9).
+6. Any other enrollment type (the Gateway's explicit `Renew` or `Reissue`): Warning, **returns null**, after the custom
+   fields call (P:546-548; test TP:1024).
+7. Any exception inside the `try`: logged at Error with the flattened exception, and **returned as FAILED** with message
+   `{flow summary}\n\nEnrollment failed: {e.Message}` (P:550-563; test TP:1037). Nothing is rethrown.
+
+The `subject` and `requestFormat` arguments are not used. The `san` dictionary is read only under the exact key
+`dnsname` (RM:419).
+
+Result decoration (`AttachFlowSummary`, P:583-596): on FAILED the flow summary block is put in front of the message; on
+success each flow entry (`Flow: Enroll`, `Flow Step 01: …`) is added to `EnrollmentContext` next to any DCV entries.
+Flow summary text formats are at F:200-231 and F:239-270; both contain elapsed milliseconds.
+
+### 6.6 Enroll new (P:371-400)
+
+`PriorCertSN` present as a key: Warning, FAILED, message `{flow summary}\n\nYou cannot renew an expired cert please perform an new enrollment.`
+No registration call (P:383-393; test TP:559).
+
+**CA call 2:** `POST /dbs/api/v2/tls/registration` (C:61), body from `GetRegistrationRequest` (RM:296-330), serialized
+with default Newtonsoft settings, so null properties are sent as `null` except the two marked `NullValueHandling.Ignore`:
+
+| JSON field | Value | Where |
+|---|---|---|
+| `csr` | The CSR text re-wrapped at 64 characters (`Pemify`, RM:23-24, no header or footer added), UTF-8 bytes, base64 | RM:301-306, 313 |
+| `certificateType` | Code from section 4, or `"-1"` | RM:309, 315 |
+| `serverSoftware` | `"-1"` always | RM:314 |
+| `term`, `applicantFirstName`, `applicantLastName`, `applicantEmailAddress`, `applicantPhoneNumber`, `organizationContact`, `businessUnit` | Section 3, `""` when absent | RM:316-324 |
+| `domainControlValidation` | `{ methodType, emailAddress }`, always present, values may be `""` | RM:321, 287-294 |
+| `notifications` | `{ enabled: true, additionalNotificationEmails: [...] }` | RM:322, 363-373 |
+| `showPrice` | `true` always | RM:325 |
+| `customFields` | `[ { name, value } ]` for each CA custom field whose label is a product parameter | RM:326, 41-69 |
+| `subjectAlternativeNames` | Types 2, 6, 7, 8, 9 only; omitted otherwise. One `{ domainName, domainControlValidation }` per `dnsname` entry | RM:327, 411-444 |
+| `evCertificateDetails` | Types 3 and 7 only; omitted otherwise. `country` set; `city`, `state`, `dateOfIncorporation`, `doingBusinessAs`, `businessCategory` are sent as `null` | RM:328, 482-487, M/EvCertificateDetails:15-20 |
+
+Per-SAN DCV (RM:425-438): method `EMAIL` picks the first address in `Addtl Sans Comma Separated DCV Emails` whose mail
+host's first label is contained in the SAN's domain name (RM:274-275), otherwise the `CN DCV Email`; any other method
+copies the CN's method and email.
+
+Outcomes (`GetEnrollmentResult`, RM:144-187):
+
+| CA answer | Status | CARequestID | StatusMessage (before flow decoration) | Where |
+|---|---|---|---|---|
+| 2xx with `result` | EXTERNALVALIDATION (90) | `result.status.uuid` | `Order Successfully Created With Order Number {result.commonName}`; `EnrollmentContext` holds DCV entries (CNAME name to value, email to email, RM:122-141) plus flow entries | RM:178-186 |
+| 400 | FAILED (11) | not set | The CA's `description` | C:66-76, RM:158-166 |
+| 2xx without `result` | FAILED | not set | `CSC Global reported success but returned no result` | RM:168-176 |
+| Null response (mock only) | FAILED | not set | `CSC Global returned no response for the registration request` | RM:148-156 |
+| Other status | FAILED, via 6.5 step 7 | not set | `Enrollment failed: Registration request failed with status code {code}: {response body}` | C:78-83 |
+| 2xx with body `null` | FAILED, via 6.5 step 7 | not set | `Enrollment failed: Registration request succeeded but the response body could not be parsed` | C:88-89 |
+| Mandatory custom field missing | FAILED, via 6.5 step 7 | not set | `Enrollment failed: Custom field {label} is marked as mandatory, but was not supplied in the request.` | RM:60-65 |
+
+A certificate is never returned from enrollment; it arrives later through synchronization (comment RM:104-108).
+Tests: TP:523-570, TP:916, TRM:103-205, TRM:369-633, TC:95-139.
+
+### 6.7 The renew-or-reissue decision (P:401-466)
+
+1. `PriorCertSN` empty: Warning, FAILED, `…\n\nCannot renew or reissue: no prior certificate serial number was supplied.` (P:403-413; test TP:574).
+2. `_certificateDataReader.GetRequestIDBySerialNumber(priorSn)` (Gateway database, not the CA). Empty: FAILED,
+   `…\n\nCannot renew or reissue: no prior request found for serial number {priorSn}.` (P:415-426; test TP:588).
+3. **CA call 2:** `GET /dbs/api/v2/tls/certificate/{first 36 characters of the request id}` (P:436-437, C:180).
+4. `orderDate` parses (`DateTime.TryParse`, current culture): order expiry = order date + 1 year; **renewal** when
+   `(orderExpiry - DateTime.UtcNow).TotalDays <= RenewalWindowDays`, otherwise **reissue** (P:439-446; tests TP:746, 783).
+5. `orderDate` missing or unparsable: fallback (P:447-455; test TP:850). Expiry = `GetExpirationDateByRequestId(id)`
+   from the Gateway, or, when that is null, `(await GetSingleRecord(id))?.RevocationDate` (a **second**
+   `GET /tls/certificate/{id}`; `GetSingleRecord` never sets `RevocationDate`, so this is always null). Renewal when
+   `expiry < DateTime.Now`; a null expiry gives reissue (test TP:606).
+6. The CA lookup throws: **swallowed** (Warning logged with the exception, P:457-460) and the same fallback runs
+   (P:461-465; test TP:820). If the fallback's own `GetSingleRecord` throws, that goes to 6.5 step 7 and the result is FAILED.
+
+The decision and its inputs are recorded as flow step `DetermineRenewOrReissue` (P:444-445, 453-454, 464-465), so the
+order date, days remaining and window appear in the requester-facing text (test TP:880).
+
+### 6.8 Renew (P:468-501)
+
+- `Applicant Last Name` not present as a key: Warning, FAILED, `…\n\nOne click Renew Is Not Available for this Certificate Type.  Use the configure button instead.`
+  (P:492-500; test TP:685).
+- Otherwise `GetRequestIDBySerialNumber` is called again and its **untrimmed** result is the `uuid` (P:476-479).
+- **CA call 3:** `POST /dbs/api/v2/tls/renewal` (C:99). Body: the fields of 6.6 plus `uuid` (RM:375-409).
+
+Outcomes (`GetRenewResponse`, RM:71-117): as 6.6 with these texts. Success: EXTERNALVALIDATION (90), id
+`result.status.uuid`, `Renewal Successfully Submitted For {commonName}`, DCV context (RM:109-116). 400: FAILED with the
+CA's `description` (RM:83-92). No result: `CSC Global reported success but returned no result`. Null:
+`CSC Global returned no response for the renewal request`. Other status: `Enrollment failed: Renewal request failed with status code {code}: {body}`
+(C:120-125). Tests: TP:657, TRM:30-95, TRM:665-712, TC:146-181.
+
+### 6.9 Reissue (P:503-543)
+
+- `Applicant Last Name` not present: FAILED, `…\n\nOne click Reissue Is Not Available for this Certificate Type.  Use the configure button instead.`
+  (P:535-543; test TP:979).
+- `GetRequestIDBySerialNumber` again; null, empty or shorter than 36: FAILED,
+  `…\n\nCannot reissue: no prior request found for the supplied certificate serial number.` (P:508-518; test TP:1000).
+- **CA call 3:** `POST /dbs/api/v2/tls/reissue` (C:142). Body: the fields of 6.6 plus `uuid` = first 36 characters (RM:446-480).
+
+Outcomes (`GetReIssueResult`, RM:206-248): success EXTERNALVALIDATION (90), `Reissue Successfully Submitted For {commonName}`,
+DCV context; 400 FAILED with `description`; no result and null as above with "reissue"; other status
+`Enrollment failed: Reissue request failed with status code {code}: {body}` (C:160-165).
+Tests: TP:706, 945, TRM:237-288, TRM:715-760, TC:188-239.
+
+### 6.10 Get single record (P:106-147)
+
+- Disabled state is **not** checked.
+- Id null, empty or shorter than 36: `ArgumentException`, caught and rethrown as below (P:111-112; tests TP:175, 182).
+- **CA call:** `GET /dbs/api/v2/tls/certificate/{first 36 characters}` (P:114-118, C:180), run as
+  `Task.Run(...).Result` (blocking).
+- The `certificate` field is base64 of PEM text. It is decoded as **ASCII** (P:122-124), `\r\n` removed, and the
+  end-entity certificate picked by `GetEndEntityCertificate` (P:872-914, leaf selection P:970-1022).
+- Returned: `CARequestID` = the 36-character prefix, `Certificate` = base64 DER of the leaf or `""` when there is no
+  certificate or none parses, `Status` = section 7 mapping of `status` (P:135-140; test TP:189). `ProductID`,
+  `RevocationDate` and `RevocationReason` are not set.
+- Any failure (bad id, non-2xx including 404 via `EnsureSuccessStatusCode` C:188, unparsable JSON, bad base64): logged
+  at Error with the exception, then **thrown** as `new Exception("Error Occurred getting single cert {e.Message}")`
+  with **no inner exception** (P:142-146; test TP:209). Because of `.Result` the message is usually the
+  `AggregateException` text.
+
+### 6.11 Revoke (P:279-329)
+
+- Disabled: Warning, `InvalidOperationException("The CSC Global CA is in the Disabled state. Enable it to perform revocations.")`
+  **thrown**, outside the `try`, so not rewrapped (P:284-288; test TP:483).
+- Id null, empty or shorter than 36: `ArgumentException`, rewrapped as below (P:293-294; test TP:436).
+- **CA call:** `PUT /dbs/api/v2/tls/revoke/{first 36 characters}` with an empty body (P:296-299, C:226).
+  `hexSerialNumber` and `revocationReason` are **not sent** (section 8). No record is read first.
+
+| CA answer | Result | Where |
+|---|---|---|
+| 2xx with any JSON object | Returns REVOKED (50); Information logged | C:248-254, RM:203, P:318-322 |
+| 400 with a `description` | `HttpRequestException("Revoke Failed with message {description}")`, caught, rethrown as `Exception("Revoke Failed with message Revoke Failed with message {description}")`, no inner | P:305-312, 324-328; test TP:456 |
+| 400 with a JSON error that has no `description` | **Returns FAILED (11)** without throwing; Warning logged | RM:197-201, P:314 |
+| 400 with an empty or `null` body | `RegistrationError` is null, so **returns REVOKED (50)** | C:231-238, RM:197-203 |
+| Null response (mock only) | Returns FAILED (11) | RM:191-195; test TP:470 |
+| Other status | `HttpRequestException("Revoke request failed with status code {code}: {body}")`, rethrown as `Exception("Revoke Failed with message …")`, no inner | C:241-246, P:324-328 |
+| 2xx with body `null` | `InvalidOperationException`, rewrapped the same way | C:250-251 |
+
+### 6.12 Synchronize (P:150-276)
+
+- Disabled: Warning, `CompleteAdding()`, return; no CA call (P:157-163; test TP:416).
+- **Full sync** (`fullSync` true): **CA call** `GET /dbs/api/v2/tls/certificate?filter=status=in=(ACTIVE,REVOKED)` (P:167-171, C:261-267).
+- **Incremental**: the same with `;effectiveDate=ge={date}` appended (C:262-265). The date is
+  `DateTime.Today - N days` formatted `yyyy/MM/dd`, N = `SyncFilterDays` when above 0, otherwise 5 (P:175-180; tests TP:252, 272).
+  The `lastSync` argument is **ignored**.
+- One request. No paging; `meta.numResults` is read into the model (M/Meta:15) and not used.
+- `results` null: Warning, nothing queued (P:213-218; test TP:289).
+- For each record (P:222-272): cancellation is checked; the status is mapped (section 7); only GENERATED and REVOKED
+  go on. The `certificate` field is base64-decoded, read as strict UTF-8 with a Latin-1 fallback, a BOM removed, line
+  ends normalized and control characters dropped (`PreparePemTextFromApi`, P:1055-1094); the leaf is extracted as in
+  6.10. Queued record: `CARequestID` = `uuid`, `Certificate` = base64 DER leaf, `Status` = mapped status,
+  `ProductID` = the CA's `certificateType` **as returned** (may be null, test TP:352) (P:246-252).
+  `RevocationDate` and `RevocationReason` are not set for revoked records.
+- Skipped with a Warning: empty or non-base64 certificate (P:261-265; test TP:305), no leaf found (P:255-259; test TP:326).
+  Skipped with a Trace: any other status (P:267-271; test TP:224).
+- The buffer is completed on success (P:183), on cancellation (P:186-192, rethrown; test TP:375) and on any other
+  exception (P:193-200, logged at Error and **rethrown** unchanged; test TP:400).
+- Logged: Information for the mode (P:169, 178), the count retrieved (P:211, C:281) and queued/skipped totals (P:275).
+
+---
+
+## 7. Status words
+
+One mapping, `RequestManager.MapReturnStatus` (RM:489-514), an exact, **case-sensitive** `switch`. It is used for get
+single record (P:139) and synchronize (P:226).
+
+| CA `status` | Gateway status | Number |
+|---|---|---|
+| `ACTIVE` | GENERATED | 40 |
+| `Initial` | INITIALIZED | 20 |
+| `Pending` | INPROCESS | 30 |
+| `REVOKED` | REVOKED | 50 |
+| anything else, including null, `""`, `active`, `PENDING` | FAILED, with a Warning `Unrecognized CSC Global status '{word}'; mapping to FAILED` | 11 |
+
+Tests: TRM:348-363 (the four words, `SOMETHING_ELSE`, null). Case variants are not tested.
+
+Statuses not taken from a CA word:
+
+| Situation | Gateway status | Where |
+|---|---|---|
+| Enrollment, renewal or reissue accepted | EXTERNALVALIDATION (90) | RM:181, 112, 243 |
+| Any enrollment failure | FAILED (11) | RM and P, section 6 |
+| Revoke accepted | REVOKED (50) | RM:203 |
+| Revoke refused without a description | FAILED (11), returned | RM:194, 200 |
+
+The CA's own `result.status.code` and `result.status.message` (M/Status:15-16) and the revoke response's `status`
+(M/RevokeSuccessResponse:16) are deserialized and never read. Synchronize asks the CA only for `ACTIVE` and `REVOKED`
+(C:261), so `Initial` and `Pending` reach the mapping only through get single record.
+
+---
+
+## 8. Revocation reasons
+
+None is sent. `Revoke` receives `revocationReason` (P:279), logs it (P:292) and calls
+`SubmitRevokeCertificateAsync(uuid)` only (P:298-299); the request is a `PUT` with an empty body (C:226). Every Gateway
+reason, including values the Gateway would consider invalid, produces the same request. Nothing is refused on the
+ground of the reason. The reason is not kept anywhere.
+
+---
+
+## 9. HTTP
+
+| Topic | Today | Where |
+|---|---|---|
+| Construction | `new HttpClient(handler ?? new HttpClientHandler(), true)` with `BaseAddress` = `CscGlobalUrl`; one per client object, and one client object per read of the plugin's `CscGlobalClient` property. Never disposed | C:286-298, P:41 |
+| Test seam | Internal constructor taking an `HttpMessageHandler` | C:28 |
+| Authentication | Two default headers on every request: `Authorization: Bearer {BearerToken}` and `apikey: {ApiKey}`. Static; no refresh, no reaction to 401 | C:295-296 |
+| Accept | `application/json` | C:292-294 |
+| Request body | `JsonConvert.SerializeObject` (default settings), sent as `StringContent` with **`Encoding.ASCII`** and `application/json` | C:61-62, 99-100, 142-143 |
+| Response body | Newtonsoft; error bodies with `NullValueHandling.Ignore` | C:65, 104, 147, 228 |
+| Retries | None. `Exceptions/RetryCountExceededException.cs` exists and is unused | — |
+| Timeout | Not set; the `HttpClient` default applies. No `CancellationToken` is passed to any call, including synchronize | C:61, 99, 142, 180, 202, 226, 267 |
+| Paging | None. `DefaultPageSize` is not read | section 2, 6.12 |
+| Proxy, TLS | Defaults of `HttpClientHandler`. No https requirement | C:288 |
+| 400 handling | Registration, renewal, reissue and revoke treat 400 as a business answer and parse the body as `{ code, description, value }` | C:66-76, 105-118, 148-158, 229-239 |
+| Other non-2xx | Registration, renewal, reissue, revoke, list: `HttpRequestException` whose message **contains the response body**. Get certificate, custom fields: body logged, then `EnsureSuccessStatusCode()` | C:78-83, 120-125, 160-165, 241-246, 269-274, 182-188, 204-210 |
+| Body `null` on 2xx | `InvalidOperationException` | C:88, 132, 169, 191, 213, 250, 278 |
+| Response disposal | `using` everywhere except the list call | C:267 |
+
+Endpoints:
+
+| Method | Path | Used by |
+|---|---|---|
+| POST | `/dbs/api/v2/tls/registration` | Enroll new (C:61) |
+| POST | `/dbs/api/v2/tls/renewal` | Renew (C:99) |
+| POST | `/dbs/api/v2/tls/reissue` | Reissue (C:142) |
+| GET | `/dbs/api/v2/tls/certificate/{uuid}` | Get single record, the renew-or-reissue decision (C:180) |
+| GET | `/dbs/api/v2/admin/customfields` | Every enrollment (C:202) |
+| PUT | `/dbs/api/v2/tls/revoke/{uuid}` | Revoke (C:226) |
+| GET | `/dbs/api/v2/tls/certificate?filter=status=in=(ACTIVE,REVOKED)[;effectiveDate=ge=yyyy/MM/dd]` | Synchronize (C:261-267) |
+
+What the client logs:
+
+| Level | Content | Where |
+|---|---|---|
+| Error | Missing connection data or `ApiKey` key; non-2xx status **with the full response body** | C:34, 48, 81, 123, 163, 185, 207, 244, 272 |
+| Warning | 400 rejections with the CA's `description`, or the raw body when there is none | C:71, 113, 153, 234 |
+| Information | Number of list results | C:281 |
+| Debug | Method entry and exit; `CscGlobalClient configured for base URL {url}` | C:44, 60, 91, … |
+| Trace | **Full request JSON** for registration, renewal, reissue; **raw response body** for renewal (error and success); certificate id; revoke UUID; list filter; custom field count | C:64, 102, 145, 109, 129, 179, 225, 266, 216 |
+
+---
+
+## 10. Logging that could contain a secret, a CSR or a request body
+
+The API key and bearer token are never written to a logger directly. The following can carry sensitive content:
+
+| What | Level | Where |
+|---|---|---|
+| Full registration request JSON: base64 CSR, applicant name, email and phone, notification emails, custom field values | Trace | P:378 and again C:64 |
+| Full renewal request JSON (same content plus `uuid`) | Trace | P:480 and C:102 |
+| Full reissue request JSON | Trace | P:523 and C:145 |
+| Full enrollment, renewal, reissue response JSON (DCV emails, CNAME tokens, price) | Trace | P:381, 483, 526; raw body C:109, C:129 |
+| Revoke response JSON | Trace | P:301 |
+| Single certificate response JSON including the certificate, the decoded PEM and the extracted leaf | Trace | P:120, 126, 131 |
+| Decoded PEM of every synchronized certificate | Trace | P:240 |
+| Subject and issuer of each parsed certificate | Trace | P:947 |
+| Prior certificate serial number | Debug, Warning | P:363, 418 |
+| Raw CA error bodies (content not controlled by the plugin) | Error, Warning | C:71, 81, 113, 123, 153, 163, 185, 207, 234, 244, 272 |
+| The same error bodies inside exception messages, logged again and **returned to the requester in `StatusMessage`** | Error / result | P:555-562, P:144-145, P:326-327, P:195 |
+| Malformed DCV email address | Warning | RM:270 |
+| Malformed values of `Enabled`, `SyncFilterDays`, `RenewalWindowDays` (not secrets) | Warning | P:73, 87, 97 |
+| Base URL | Debug | C:44 |
+| Flow step details and failure reasons, logged at Trace and copied into `StatusMessage` / `EnrollmentContext` | Trace / result | F:36-178, P:583-596 |
+
+Nothing is redacted anywhere. A bearer token or key could reach a log only if the CA echoed it in an error body.
+
+---
+
+## 11. Tests
+
+One test project, `cscglobal-caplugin.Tests` (xunit, Moq, net8.0). `dotnet test` on 2026-12-03: **206 passed, 0 failed,
+0 skipped**.
+
+| Class | Tests | Covers | How the CA is faked |
+|---|---|---|---|
+| `CSCGlobalCAPluginTests` (TP) | 76 | Initialize parsing; get single record; synchronize (full, incremental, null results, bad certificates, cancel, failure, disabled); revoke; every enroll branch including the order-window decision and flow text; ping; both validate methods; annotations and product ids; end-entity extraction | `Mock<ICscGlobalClient>` put in through `ClientFactory` (TP:32-41); `Mock<ICertificateDataReader>`; self-signed certificates made in the test (TP:50-61) |
+| `RequestManagerTests` (TRM) | 77 | Result mapping for enroll, renew, reissue, revoke; DCV matching; status mapping; request building for every product id and older name; custom fields; SAN and EV routing; notifications | No CA; plain objects |
+| `CscGlobalClientTests` (TC) | 31 | Constructor edge cases; for each of the seven calls: success parse, 400, other error, body `null`; the path of each request; the date filter | `FakeHttpMessageHandler` returning a canned response (TC:22-40), through the internal constructor |
+| `FlowLoggerTests` (TF) | 22 | The plugin's own `FlowLogger` | `Mock<ILogger>` |
+
+Not covered:
+
+- Any call to the real CA or a sandbox. No recorded real responses, apart from one shape noted as seen in production (TC:200-213).
+- The HTTP method, headers (`apikey`, `Authorization`) and the **body** of any request as sent on the wire; client
+  tests assert only that the URL contains the path. The ASCII encoding and the null-valued JSON fields are not asserted.
+- The `status=in=(ACTIVE,REVOKED)` filter text; paging; timeouts; cancellation inside a call.
+- `CscGlobalUrl` or `BearerToken` missing while `ApiKey` is present; a malformed URL.
+- Status words in another case; `Initial` and `Pending` through get single record.
+- A request id longer than 36 characters on any path.
+- Revoke with a 400 that has an empty body; that the reason is ignored (tests always pass 0).
+- The fallback path when the Gateway has no expiry **and** the CA lookup fails.
+- Duplicate CNAME names in DCV details; `ProductParameters` null with custom fields present.
+- What `certificateType` the CA returns in a listing (tests use product names, TP:232-234; the revoke test uses `"4"`, TC:323).
+- A CSR that arrives with PEM headers or line breaks (tests use `"csr"` and `"sample-csr-body"`).
+- A culture in which `/` is not the date separator.
+- The explicit `Renew` and `Reissue` enrollment types beyond "returns null".
+- Target frameworks net6.0 and net10.0 (tests run on net8.0 only).
+
+---
+
+## 12. Defects and risks
+
+Listed, not fixed. "Serious" marks the ones most likely to hurt in production.
+
+| # | What | Where |
+|---|---|---|
+| D1 | **Serious.** Revoke reports REVOKED (50) for a 400 whose body is empty or `null`, and for any 2xx JSON object regardless of content: success is inferred from the absence of an error object | C:229-239, RM:189-204 |
+| D2 | **Serious.** Revoke returns FAILED (11) as a normal return value (no exception) when the CA refuses without a `description`; whether the Gateway treats a returned 11 as a failure is not shown | P:305-322, RM:191-201 |
+| D3 | **Serious.** Blocking call: `Task.Run(...).Result` inside an `async` method | P:116-118 |
+| D4 | **Serious.** Inner exceptions lost: get single record and revoke rethrow `new Exception(text)` without the original, changing the type and dropping the stack; revoke doubles its prefix | P:145, P:327, P:310-311 |
+| D5 | **Serious.** A new `CscGlobalClient` and a new, never disposed `HttpClient` on every read of the property: three or four per enrollment, one per revoke, lookup and sync | P:41, C:288 |
+| D6 | **Serious.** Synchronize makes one unpaged request, ignores `meta.numResults` and `DefaultPageSize`; if the CA limits a response, records are silently missed | C:258-284, P:205-218 |
+| D7 | **Serious.** Request and response bodies, CSRs, certificates and personal data are logged in full at Trace, and CA error bodies at Error and in requester-facing messages | section 10 |
+| D8 | Missing `ApiKey` leaves a half-built client that fails later with `NullReferenceException`; missing `CscGlobalUrl` or `BearerToken` throws `KeyNotFoundException`; none is reported when the CA is saved | C:32-49, P:624-646 |
+| D9 | Validate connection checks nothing and ping contacts nothing, so a wrong URL or credential is found only at the first enrollment or sync | P:599-646 |
+| D10 | The fallback expiry reads `RevocationDate` from `GetSingleRecord`, which never sets it; that branch always yields null, hence reissue, and costs a second CA call | P:450-452, 461-463, P:135-140 |
+| D11 | In the `catch` fallback, `GetSingleRecord` repeats the call that just failed; its failure turns the whole enrollment into FAILED | P:457-466 |
+| D12 | `DateTime.TryParse(orderDate)` depends on the server culture and yields an unspecified-kind time compared with `DateTime.UtcNow`; the fallback compares with local `DateTime.Now` | P:439-442, 452 |
+| D13 | The sync date uses `ToString("yyyy/MM/dd")`, where `/` is the culture's date separator; on some cultures the filter would not contain slashes | P:177 |
+| D14 | Annotation and log say the incremental filter is on expiration date; the query filters `effectiveDate`. `lastSync` is ignored and local `DateTime.Today` is used | P:727, P:178, C:264, P:150 |
+| D15 | Enroll returns **null** for the explicit `Renew` and `Reissue` enrollment types, after calling the CA for custom fields | P:546-548 |
+| D16 | The custom fields call is made before any validation, also for requests that are then refused without it | P:367 |
+| D17 | Request id handling differs by path: renewal sends the untrimmed id, reissue and revoke the first 36 characters, get single record reports under the prefix | P:476-479, 520, 296, 137 |
+| D18 | A success result can carry a null `CARequestID` when the response has no `status` | RM:182, 113, 244 |
+| D19 | An unknown product id is sent to the CA as certificate type `-1` | RM:360 |
+| D20 | `productInfo.ProductParameters` is dereferenced without a null check in custom field mapping and SAN email lookup, although `Enroll` guards its own copy | RM:51, RM:427, P:358 |
+| D21 | Duplicate CNAME names in DCV details throw from `Dictionary.Add` **after** the CA has accepted the order; the requester sees FAILED and no id | RM:131, P:396 |
+| D22 | DCV email matching is a substring test of the mail host's first label against the SAN | RM:274-275 |
+| D23 | Only the SAN key `dnsname`, in that exact spelling, is read; other keys are ignored | RM:419 |
+| D24 | Notification emails are split without trimming | RM:371 |
+| D25 | `Pemify` re-wraps whatever CSR text it is given at 64 characters without adding or removing headers; a CSR that already has headers or line breaks would be mangled. It is recursive | RM:23-24, 301 |
+| D26 | Request bodies are encoded as ASCII, so a non-ASCII character in any field becomes `?` | C:62, 100, 143 |
+| D27 | Get single record decodes the certificate text as ASCII and synchronize as UTF-8 with cleaning; the two can disagree on the same record | P:122-127, P:1055-1094 |
+| D28 | Leaf selection returns the first candidate when there are several unrelated end-entity certificates | P:1000-1003; test TP:1232 |
+| D29 | The status switch is case-sensitive; a change of case by the CA turns every record into FAILED and drops it from sync | RM:493-511, P:229-230 |
+| D30 | Revoked records are synchronized without a revocation date or reason | P:246-252 |
+| D31 | The list response is not disposed | C:267 |
+| D32 | No timeout, retry or cancellation on any CA call; the sync token is checked only between records | section 9, P:224 |
+| D33 | `ValidateProductInfo` skips all checks when disabled and throws `NullReferenceException` for null product info | P:662-670 |
+| D34 | `SyncFilterDays` is not reset in `Initialize`; a malformed value keeps whatever was there before | P:77-89 |
+| D35 | `Enabled` and `DefaultPageSize` are annotated as `String`; `DefaultPageSize` does nothing; `Enabled` and `RenewalWindowDays` are missing from the manifest and README | P:690-724, IM:16-37 |
+| D36 | Get single record does not honour the disabled state | P:106-147 |
+| D37 | A new enrollment that carries `PriorCertSN` is refused with a message that tells the user to do a new enrollment | P:375, 385-392 |
+| D38 | Renewal and reissue depend on the presence of the `Applicant Last Name` key, not on a value | P:471, 504 |
+| D39 | Machine-specific post-build step; duplicate `status` key in the manifest; stale second change log; unused exception type; end-of-life `net6.0` target with a different Keyfactor.PKI version | PROJ:15-17, IM:6-8, `Exceptions/RetryCountExceededException.cs`, PROJ:26-30 |
+| D40 | The success message says "Order Number" and prints the common name | RM:184 |
+
+---
+
+## 13. Toolkit mapping
+
+Read from the XML documentation of `Keyfactor.CAPlugin.Toolkit.*` 0.1.0-preview.2 in the NuGet package folder
+(packages `abstractions`, `config`, `logging`, `http`, `pki`, `sync`, `core`, `gateway`). The packages `testing`,
+`conformance` and `manifest` are present only as 0.1.0-preview.1 and `testing.gateway` is not present, so their types
+were **not read**. "Not documented" means the XML has no entry for the member; it may still exist.
+
+| Piece today | Toolkit replacement | Fit, and what has no place |
+|---|---|---|
+| Connection settings and `Initialize` parsing (section 2) | A class deriving from `PluginConfigBase` with `[Setting]`; `ConfigBinder`; `SettingSchema.Annotations` | `SettingAttribute` documents `Name`, `Default`, `Secret`, `Sources`, `Aliases`, `Unlisted`, `Attestation`. The properties `PluginConfigBase` itself supplies are **not documented** (only `MaxPageSize` is), so it is unknown whether its `Enabled`, page size and sync look-back settings use the names `Enabled`, `DefaultPageSize`, `SyncFilterDays`. The binder collects errors; today a malformed `Enabled`, `SyncFilterDays` or `RenewalWindowDays` falls back to a default with a warning. Annotation types `String` for `Enabled` and `DefaultPageSize` may change |
+| `RenewalWindowDays` | `RenewalFields` (`[SettingGroup]`) or `OrderPluginConfigBase` | Members of both are not documented, so the setting name and default they bring are unknown |
+| Disabled behaviour | The base class "checked the plugin is enabled"; `CaBusinessException` mentions a disabled CA | Today each operation differs: enroll returns FAILED with a fixed text, revoke throws `InvalidOperationException`, sync completes empty, ping and both validations return quietly, get single record ignores it. What the base class does per operation is not documented |
+| Template parameters (section 3) | A product settings class named by `CaPlugin.ProductConfigType`; `EnrollContext.ProductSettings`; shared groups `RequesterFields`, `OrganizationFields`, `ValidityFields` | Group members and their setting names are not documented; the existing names contain spaces and parentheses and must keep binding. **No documented place for parameters whose names are only known at run time** (the CA's custom field labels) or for `PriorCertSN`: `EnrollContext` documents no raw product-parameter member |
+| Product ids and older names (section 4) | `CaPlugin.ProductIds` | No documented notion of an older name that is accepted and still advertised, or of case-insensitive matching. `ConstraintsFor(product)` exists for limits only |
+| Request id (section 5) | `CaRequestId.Parse(text, adapter)` with `FixedWidthRequestIdAdapter(36)` | Fits: a 36-character prefix and "the rest". A plain UUID has no pipe, so the adapter is asked first. What the adapter returns for an id of exactly 36 characters (an empty last part?) is not documented |
+| `CSCGlobalCAPlugin : IAnyCAPlugin` | `CAPluginBase<TConfig>` over `CaPlugin<TConfig>` | Hooks `EnrollNewAsync`, `RenewAsync`, `ReissueAsync`, `RevokeAsync` appear only inside references; `GetRecordAsync` and `Capabilities` have no entry at all |
+| Validate connection, ping (no CA call) | `ValidateAsync`, `PingAsync`, optional `PreflightAsync` | The toolkit expects a call to the CA; today there is none. Any call added is a new request to the CA |
+| Validate product | Not documented | Today: unknown product throws `ArgumentException("Cannot find …")`; skipped when disabled |
+| Enroll result: EXTERNALVALIDATION with an id and a message | `EnrollOutcome.Pending(string, string)` ("reported as EXTERNALVALIDATION") | **No documented place for `EnrollmentContext`**: the DCV instructions (CNAME name and value, email) and the per-step flow entries shown in Command today. `EnrollOutcome.Issued` and `.Failed` are not documented |
+| FAILED results built from the CA's `description` | `CaBusinessException`, or a failed outcome | Fits. Today's exact message texts, including the multi-line flow block, would change unless reproduced |
+| Outer `catch` turning every exception into FAILED | `EnrollCoreAsync`: "Unexpected faults come back as FAILED with a step-aware summary" | Fits in kind; the text differs |
+| Renew-or-reissue decision (6.7) | Override `ResolveRenewOrReissue(config, string)`, `RenewalPolicy.Decide(expiry, windowDays, now)` | `Decide` can take order date + 1 year. **No place for the rest**: the hook is documented without a `CancellationToken` and looks synchronous, while the decision needs an HTTP call to the CA and an async Gateway lookup (rule 11 forbids blocking); the fallback rule ("renew only when already expired, reissue when unknown") differs from `Decide` ("no earlier certificate means New"); the second parameter's meaning is not documented |
+| Explicit `Renew` / `Reissue` enrollment types return null | The base routes them to `RenewAsync` / `ReissueAsync` | Behaviour would change from null to a real renewal or reissue |
+| "New with `PriorCertSN` is refused", "`Applicant Last Name` must be present" | None | Plugin-specific rules; they would live in the hooks |
+| Get single record | `GetRecordAsync` returning `CaCertificateRecord` or null | `CaCertificateRecord` documents `CaRequestId`, `Certificate`, `RevocationReason`; its status and product members are not documented. Today a failure throws; "or null" is a different outcome for a missing record |
+| Revoke | `RevokeAsync(config, id, hexSerial, reason, ct)`, `GuardRevocations`, `AuditLog` | `GuardRevocations` defaults to true and reads the record first: **an extra `GET /tls/certificate/{uuid}` that is not sent today**, and a refusal for a certificate that is not issued. No place for "return FAILED without throwing" |
+| Revocation reasons (none sent) | `RevocationReasonMap<T>`, `CaPlugin.RevocationReasons` | A map refuses unmapped reasons unless `FallbackTo` is set. Today every reason is accepted and dropped; leaving `RevocationReasons` unset appears to keep that |
+| Status switch (section 7) | `StatusMap` | "Matching is case-insensitive": `active` or `PENDING` would map where today they become FAILED. Only `CertStatus.Pending` is documented; whether `CertStatus` has values that the Gateway adapter turns into INITIALIZED (20) and INPROCESS (30) is not documented, nor is the construction of a map (`Resolve` is the only documented member) |
+| Synchronize | `ListCertificatesAsync(config, SyncContext, ct)`; `SyncEngine`; `SyncBuffer` | `SyncContext.Since` "already combines the last run and SyncFilterDays"; today `lastSync` is ignored, the default is 5 days from local midnight and the filter is on `effectiveDate` in `yyyy/MM/dd`. The Gateway adapter's known-status lookup would skip unchanged records, which today are always re-sent. No documented place for the product id on a record. Today's rule "emit only GENERATED and REVOKED, skip records without a parsable certificate" is plugin-specific |
+| `HttpClient` construction | `HttpClientBuilder.Build(options, logger, handler)` | Enforces https (plain HTTP only for loopback); today any URL is accepted. Members of `HttpOptions` for base address and timeout are not documented |
+| Two static headers (`apikey`, `Authorization: Bearer`) | `HeaderAuthenticator`; `JsonApiClient.Authenticator` or `AuthHeaders` | `Authenticator` takes one; sending two fixed headers appears to need `AuthHeaders`. `HeaderAuthenticator`'s constructor is not documented. `BearerAuthenticator` is for fetched tokens and does not fit a pasted one |
+| JSON calls | `JsonApiClient.SendAsync(method, path, body, operation, ct, tolerate)`; `ApiJson` | `tolerate` can return a 400 to the caller, which the business-error handling needs. `SendAsync` takes a `System.Text.Json` `JsonNode` body while `ApiJson` is Newtonsoft. **`ApiJson` leaves null properties out on write; today nulls are sent** (for example the five empty `evCertificateDetails` fields), which changes the request. The body encoding is not documented; today it is ASCII |
+| No retries | `RetryHandler` | Retries 429 for every method and 5xx/408 for idempotent ones, which includes the `PUT` revoke and all `GET`s. New behaviour; `RetryOptions.MaxAttempts = 1` turns it off |
+| Error bodies in exceptions and logs | `CaApiException` with a bounded, redacted excerpt; `TraceHandler` | Fits; texts shown to requesters change |
+| Trace logging of requests and CSRs | `Redactor.LogSafe`, `Redactor.Csr`, `TraceHandler` | Fits |
+| Plugin `FlowLogger` (steps, branches, skip, multi-line summary, per-step entries) | `Logging.Flow` | AGENTS.md names "the toolkit's `FlowLogger`"; the XML documents a type `Flow` with `Steps`, `Summary` and `Fail`, and `FlowLogger` only through `LogNotices`. `Flow.Summary` is **one line with no request values**; today's summary is a multi-line block with timings and details, and a dictionary form for `EnrollmentContext`. Branch and skip have no documented equivalent |
+| Certificate extraction (`GetEndEntityCertificate`, `PreparePemTextFromApi`) | `CertificateChain.Parse(string)`, `.EndEntityBase64` | `Parse` throws when there is no certificate or more than one unrelated end-entity; today those give `""` (record skipped) and "the first one". The CA's value is base64 of PEM text, which `Parse` does not list as an input, so the outer decoding and character cleaning stay in the plugin |
+| CSR handling (`Pemify`, base64 of the text) | `PemHelpers.NormalizeCsr`, `CsrReader` | `NormalizeCsr` returns a PEM **with headers**; today none are sent. Using it changes the request |
+| SAN handling (`dnsname` key only) | `EnrollContext.Sans` (`SanSet`) | Normalizes several spellings; more SANs could be sent than today |
+| Pending orders | `PendingOrders.WaitForIssuanceAsync` | Not used today: enrollment never waits or polls |
+| Test doubles (`Mock<ICscGlobalClient>`, `FakeHttpMessageHandler`) | `ScriptedHandler`, `PlaybackHandler`, `FakeCa`, `CertificateFixtures`, `CsrFactory` | In packages not available at preview.2; not read |
+| Manifest and docs | `ConfigDocs`, `ManifestSetting` | `ConfigDocs` members are not documented |
+
+---
+
+## 14. Behaviour changes
+
+| What | Old | New | Status (Proposed or Decided) | Date |
+|---|---|---|---|---|
+| | | | | |
+
+---
+
+## 15. Open questions
+
+| # | Question |
+|---|---|
+| Q1 | The toolkit ships `net8.0` only. The plugin targets `net6.0;net8.0;net10.0`. Is `net6.0` to be dropped in M1? |
+| Q2 | The toolkit's Gateway package needs Keyfactor.AnyGateway.IAnyCAPlugin 3.3.0 and Keyfactor.PKI 8.3.1; the plugin is on 3.1.0 and 8.1.1. Are those version changes approved (rule 12), and does the Gateway named in the manifest (`24.2.0`) load them? |
+| Q3 | The packages `testing`, `conformance` and `manifest` exist only as 0.1.0-preview.1 on this machine and `testing.gateway` not at all. Which version do stages M4, M6 and M7 use? |
+| Q4 | Does the CSC API page the certificate list, and what is its largest response? The code and tests do not show it. What was `DefaultPageSize` meant to do? |
+| Q5 | Has any released version stored a request id longer than 36 characters (the `Substring(0, 36)` calls and the "pipe delimiter" comments suggest one was expected)? |
+| Q6 | What does the CA return in `certificateType` on a listing: the numeric code sent at enrollment or a product name? Synchronize reports it unchanged as the product id. |
+| Q7 | What does the Gateway do with an integer 11 returned from `Revoke`, and with a null `EnrollmentResult`? |
+| Q8 | In what form does the Gateway pass the CSR (bare base64 or PEM with headers)? `Pemify` is only correct for bare base64 without line breaks. |
+| Q9 | Does the CA accept or need a revocation reason on `PUT /tls/revoke/{uuid}`? Today none is sent. |
+| Q10 | Which other `status` words can the CA return (expired, cancelled, pending variants), and in what case? Only four are handled. |
+| Q11 | What does a revoke success body look like? D1 exists because the code never reads it. |
+| Q12 | Is the incremental filter meant to be on `effectiveDate` (as coded) or expiration date (as documented)? |
+| Q13 | Does the CA require the null-valued JSON fields and the ASCII body it receives today, or would omitted nulls and UTF-8 be accepted? Rule 1 says requests must not change; the toolkit's JSON policy omits nulls. |
+| Q14 | Must the requester-facing texts stay exactly as they are (multi-line flow block in `StatusMessage`, per-step entries and DCV instructions in `EnrollmentContext`)? The toolkit documents a one-line summary and no context dictionary. |
+| Q15 | May validate connection and ping start calling the CA, and may revoke read the record first (`GuardRevocations`)? Each is a request the CA does not receive today. |
+| Q16 | Should `Enabled` and `RenewalWindowDays` appear in the manifest and README? They are offered by the code and listed in neither. |
+| Q17 | Are the pre-1.0.2 parameter names (`CN DCV Email (admin@boingy.com)`, `Aplicant Pgone (+nn.nnnnnnnn)`) still present in any deployed template, and should they become aliases? |
+| Q18 | How is the renew-or-reissue decision, which needs a CA call and an async Gateway lookup, to be made from `ResolveRenewOrReissue`, which is documented without a cancellation token? |

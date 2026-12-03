@@ -32,6 +32,9 @@ These are not negotiable. If one of them blocks you, stop and say so; do not wor
 3. **Do not change behaviour silently.** If the toolkit does something differently from the old code (a different status
    for a failure, a refusal where there was none, a different log line an operator may rely on), say so in your report and
    add it to "Behaviour changes" in the baseline as Proposed. The person decides.
+   The toolkit's defaults are themselves behaviour changes when the old code did otherwise: https enforced, retries of
+   GET and PUT, a read before a revoke, null fields left out of JSON, status words matched without regard to case. Each
+   one is Proposed until the person decides; where the toolkit has a switch, keep the old behaviour until then.
 4. **Do not fix defects in passing.** A defect you find goes in the baseline's defect list. Fix it only in the stage that
    covers it, or when asked.
 5. **Never weaken a check.** Do not suppress a warning with `#pragma`, `NoWarn` or an attribute. Do not edit workflows in
@@ -67,9 +70,9 @@ These are not negotiable. If one of them blocks you, stop and say so; do not wor
 | Revocation reasons | a `RevocationReasonMap<T>` |
 | A request id of several parts, or an old id format | `CaRequestId`, with an adapter such as `FixedWidthRequestIdAdapter` for ids already stored |
 | A certificate, chain or bundle in any order | `CertificateChain.Parse` |
-| Step-by-step flow logging | the toolkit's `FlowLogger` (the base class starts one for every hook) |
+| Step-by-step flow logging | the toolkit's `Flow` (the base class starts one for every hook) |
 | The renew-or-reissue decision | `RenewalPolicy.Decide`, from an override of `ResolveRenewOrReissue` |
-| An order that takes time | `ctx.WaitForIssuanceAsync` |
+| An order that takes time | `PendingOrders.WaitForIssuanceAsync`, called as `ctx.WaitForIssuanceAsync(...)` |
 | Certificates in tests | `FakeCa`, `CertificateFixtures`, `CsrFactory` |
 | A fake network in tests | `ScriptedHandler`, `PlaybackHandler` |
 
@@ -102,7 +105,8 @@ outside the repository; reading it is expected and allowed:
 ```
 
 The packages are `abstractions`, `config`, `logging`, `http`, `pki`, `sync`, `core`, `gateway`, `manifest`, `testing`,
-`testing.gateway` and `conformance`. Search those files before you use a type or member. Where the XML does not describe a
+`testing.gateway` and `conformance`. Use the version pinned in `Directory.Packages.props`, or the one the stage's prompt
+names before that file exists. Search those files before you use a type or member. Where the XML does not describe a
 member, say so in your report; that is a gap in the toolkit, and the person wants to know.
 
 ## When to stop and ask
@@ -114,7 +118,8 @@ member, say so in your report; that is a gap in the toolkit, and the person want
 
 ## Done means
 
-- `dotnet build` has no new warnings and `dotnet test` passes, and you ran both.
+- `dotnet build` has no new warnings and `dotnet test` passes, and you ran both (in a stage that changes no code, `dotnet test`
+  alone, to show nothing moved).
 - Your report gives: files changed; tests added, changed and removed, with the count before and after; every behaviour
   difference; every defect found; every place the toolkit or these instructions were unclear or missing; and the final
   lines of each command's output.
