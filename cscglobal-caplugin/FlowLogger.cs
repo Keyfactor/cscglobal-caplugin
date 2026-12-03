@@ -8,46 +8,47 @@
 using System.Diagnostics;
 using System.Text;
 using Microsoft.Extensions.Logging;
+using ToolkitFlow = Keyfactor.CAPlugin.Toolkit.Logging.Flow;
+using ToolkitFlowLogger = Keyfactor.CAPlugin.Toolkit.Logging.FlowLogger;
 
 namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
 /// <summary>
-///     Step-oriented trace logger for CA plugin pipelines. Wraps a sequence of named steps with
-///     timings, branches, and outcomes into a single appended summary block that is attached
-///     to <see cref="EnrollmentResult.StatusMessage" /> on both success and failure, giving
-///     operators a single scannable breadcrumb trail per plugin operation (Enroll, Revoke, Sync).
+///     Step record for one plugin operation (Enroll, Revoke, Synchronize). All logging goes through the
+///     toolkit's <see cref="ToolkitFlow" />: begin and end, the name of each step, and one redacted line
+///     per step outcome. This class keeps only what the toolkit's flow does not hold: the status, detail
+///     and elapsed time of each step, from which it builds the summary block and the per-step entries
+///     that are attached to <see cref="EnrollmentResult.StatusMessage" /> and
+///     <see cref="EnrollmentResult.EnrollmentContext" /> and shown to requesters.
 /// </summary>
 public class FlowLogger : IDisposable
 {
-    private readonly ILogger _logger;
+    private readonly ToolkitFlow _flow;
     private readonly string _flowName;
-    private readonly Stopwatch _overallStopwatch;
     private readonly List<FlowStep> _steps = new();
     private readonly Stack<string> _branchStack = new();
 
     public FlowLogger(ILogger logger, string flowName)
     {
-        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        if (logger == null) throw new ArgumentNullException(nameof(logger));
         _flowName = flowName ?? throw new ArgumentNullException(nameof(flowName));
-        _overallStopwatch = Stopwatch.StartNew();
-        _logger.LogTrace("[FLOW:{FlowName}] === BEGIN ===", _flowName);
+        _flow = ToolkitFlowLogger.Begin(logger, flowName);
     }
 
     public void Step(string name, string detail = null)
     {
         var step = new FlowStep { Name = name, Detail = detail, Status = StepStatus.Success };
         _steps.Add(step);
-        var prefix = GetPrefix();
+        _flow.Step(name);
         if (detail != null)
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} - {Detail}", _flowName, prefix, name, detail);
-        else
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName}", _flowName, prefix, name);
+            _flow.Debug($"{GetPrefix()}[OK] {name} - {detail}");
     }
 
     public void Step(string name, Action action, string detail = null)
     {
         var sw = Stopwatch.StartNew();
         var step = new FlowStep { Name = name, Detail = detail };
+        _flow.Step(name);
         try
         {
             action();
@@ -55,9 +56,7 @@ public class FlowLogger : IDisposable
             step.Status = StepStatus.Success;
             step.ElapsedMs = sw.ElapsedMilliseconds;
             _steps.Add(step);
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} ({Elapsed}ms){DetailSuffix}",
-                _flowName, prefix, name, sw.ElapsedMilliseconds, FormatDetail(detail));
+            _flow.Debug($"{GetPrefix()}[OK] {name} ({sw.ElapsedMilliseconds}ms){FormatDetail(detail)}");
         }
         catch (Exception ex)
         {
@@ -66,9 +65,7 @@ public class FlowLogger : IDisposable
             step.ElapsedMs = sw.ElapsedMilliseconds;
             step.ErrorMessage = ex.Message;
             _steps.Add(step);
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} ({Elapsed}ms) - {Error}",
-                _flowName, prefix, name, sw.ElapsedMilliseconds, ex.Message);
+            _flow.Debug($"{GetPrefix()}[FAIL] {name} ({sw.ElapsedMilliseconds}ms) - {ex.Message}");
             throw;
         }
     }
@@ -77,6 +74,7 @@ public class FlowLogger : IDisposable
     {
         var sw = Stopwatch.StartNew();
         var step = new FlowStep { Name = name, Detail = detail };
+        _flow.Step(name);
         try
         {
             await action();
@@ -84,9 +82,7 @@ public class FlowLogger : IDisposable
             step.Status = StepStatus.Success;
             step.ElapsedMs = sw.ElapsedMilliseconds;
             _steps.Add(step);
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} ({Elapsed}ms){DetailSuffix}",
-                _flowName, prefix, name, sw.ElapsedMilliseconds, FormatDetail(detail));
+            _flow.Debug($"{GetPrefix()}[OK] {name} ({sw.ElapsedMilliseconds}ms){FormatDetail(detail)}");
         }
         catch (Exception ex)
         {
@@ -95,9 +91,7 @@ public class FlowLogger : IDisposable
             step.ElapsedMs = sw.ElapsedMilliseconds;
             step.ErrorMessage = ex.Message;
             _steps.Add(step);
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} ({Elapsed}ms) - {Error}",
-                _flowName, prefix, name, sw.ElapsedMilliseconds, ex.Message);
+            _flow.Debug($"{GetPrefix()}[FAIL] {name} ({sw.ElapsedMilliseconds}ms) - {ex.Message}");
             throw;
         }
     }
@@ -106,6 +100,7 @@ public class FlowLogger : IDisposable
     {
         var sw = Stopwatch.StartNew();
         var step = new FlowStep { Name = name, Detail = detail };
+        _flow.Step(name);
         try
         {
             var result = await action();
@@ -113,9 +108,7 @@ public class FlowLogger : IDisposable
             step.Status = StepStatus.Success;
             step.ElapsedMs = sw.ElapsedMilliseconds;
             _steps.Add(step);
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} ({Elapsed}ms){DetailSuffix}",
-                _flowName, prefix, name, sw.ElapsedMilliseconds, FormatDetail(detail));
+            _flow.Debug($"{GetPrefix()}[OK] {name} ({sw.ElapsedMilliseconds}ms){FormatDetail(detail)}");
             return result;
         }
         catch (Exception ex)
@@ -125,9 +118,7 @@ public class FlowLogger : IDisposable
             step.ElapsedMs = sw.ElapsedMilliseconds;
             step.ErrorMessage = ex.Message;
             _steps.Add(step);
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} ({Elapsed}ms) - {Error}",
-                _flowName, prefix, name, sw.ElapsedMilliseconds, ex.Message);
+            _flow.Debug($"{GetPrefix()}[FAIL] {name} ({sw.ElapsedMilliseconds}ms) - {ex.Message}");
             throw;
         }
     }
@@ -136,6 +127,7 @@ public class FlowLogger : IDisposable
     {
         var sw = Stopwatch.StartNew();
         var step = new FlowStep { Name = name, Detail = detail };
+        _flow.Step(name);
         try
         {
             var result = action();
@@ -143,9 +135,7 @@ public class FlowLogger : IDisposable
             step.Status = StepStatus.Success;
             step.ElapsedMs = sw.ElapsedMilliseconds;
             _steps.Add(step);
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} ({Elapsed}ms){DetailSuffix}",
-                _flowName, prefix, name, sw.ElapsedMilliseconds, FormatDetail(detail));
+            _flow.Debug($"{GetPrefix()}[OK] {name} ({sw.ElapsedMilliseconds}ms){FormatDetail(detail)}");
             return result;
         }
         catch (Exception ex)
@@ -155,9 +145,7 @@ public class FlowLogger : IDisposable
             step.ElapsedMs = sw.ElapsedMilliseconds;
             step.ErrorMessage = ex.Message;
             _steps.Add(step);
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} ({Elapsed}ms) - {Error}",
-                _flowName, prefix, name, sw.ElapsedMilliseconds, ex.Message);
+            _flow.Debug($"{GetPrefix()}[FAIL] {name} ({sw.ElapsedMilliseconds}ms) - {ex.Message}");
             throw;
         }
     }
@@ -166,23 +154,22 @@ public class FlowLogger : IDisposable
     {
         var step = new FlowStep { Name = name, Status = StepStatus.Failed, ErrorMessage = reason };
         _steps.Add(step);
-        var prefix = GetPrefix();
-        _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} - {Reason}", _flowName, prefix, name, reason);
+        _flow.Step(name);
+        _flow.Debug($"{GetPrefix()}[FAIL] {name} - {reason}");
     }
 
     public void Skip(string name, string reason)
     {
         var step = new FlowStep { Name = name, Status = StepStatus.Skipped, Detail = reason };
         _steps.Add(step);
-        var prefix = GetPrefix();
-        _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[SKIP] {StepName} - {Reason}", _flowName, prefix, name, reason);
+        _flow.Step(name);
+        _flow.Debug($"{GetPrefix()}[SKIP] {name} - {reason}");
     }
 
     public void Branch(string name)
     {
         _branchStack.Push(name);
-        var prefix = GetPrefix();
-        _logger.LogTrace("[FLOW:{FlowName}] {Prefix}>> {BranchName}", _flowName, prefix, name);
+        _flow.Debug($"{GetPrefix()}>> {name}");
     }
 
     public void EndBranch()
@@ -190,8 +177,7 @@ public class FlowLogger : IDisposable
         if (_branchStack.Count > 0)
         {
             var name = _branchStack.Pop();
-            var prefix = GetPrefix();
-            _logger.LogTrace("[FLOW:{FlowName}] {Prefix}<< {BranchName}", _flowName, prefix, name);
+            _flow.Debug($"{GetPrefix()}<< {name}");
         }
     }
 
@@ -205,7 +191,7 @@ public class FlowLogger : IDisposable
         var succeeded = _steps.Count(s => s.Status == StepStatus.Success);
         var failed = _steps.Count(s => s.Status == StepStatus.Failed);
         var skipped = _steps.Count(s => s.Status == StepStatus.Skipped);
-        var elapsed = _overallStopwatch.ElapsedMilliseconds;
+        var elapsed = _flow.ElapsedMilliseconds;
 
         var sb = new StringBuilder();
         sb.AppendLine($"Flow: {_flowName}  [{overallStatus}]  Total: {elapsed}ms");
@@ -246,7 +232,7 @@ public class FlowLogger : IDisposable
         var entries = new Dictionary<string, string>
         {
             [$"Flow: {_flowName}"] =
-                $"[{overallStatus}] {_overallStopwatch.ElapsedMilliseconds}ms total - " +
+                $"[{overallStatus}] {_flow.ElapsedMilliseconds}ms total - " +
                 $"{_steps.Count} steps ({succeeded} ok, {failed} failed, {skipped} skipped)"
         };
 
@@ -271,9 +257,8 @@ public class FlowLogger : IDisposable
 
     public void Dispose()
     {
-        _overallStopwatch.Stop();
-        var summary = GetSummary();
-        _logger.LogTrace("[FLOW:{FlowName}] === END ===\n{Summary}", _flowName, summary);
+        _flow.Debug($"=== END ===\n{GetSummary()}");
+        _flow.Dispose();
     }
 
     private string GetPrefix()

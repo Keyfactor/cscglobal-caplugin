@@ -636,7 +636,9 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 
 | What | Old | New | Status (Proposed or Decided) | Date |
 |---|---|---|---|---|
-| | | | | |
+| Flow log lines (stage M1). Text in `StatusMessage` and `EnrollmentContext` is unchanged | Written by the plugin at **Trace**, not redacted: `[FLOW:{name}] === BEGIN ===`, `[FLOW:{name}] [OK]\|[FAIL]\|[SKIP] {step} ({n}ms) - {detail}`, `>>`/`<<` branch lines, `=== END ===` with the summary block | Written by the toolkit's `Flow`, redacted: **Information** `[{name}:{correlation id}] begin` and `end ({n} ms)`; **Debug** `step {step}` when a step starts, then Debug `[OK]\|[FAIL]\|[SKIP] {step} …`, branch lines and the `=== END ===` block. Two new Information lines per enroll, revoke and synchronize. The toolkit's `end with failure` and its Error line are never produced, because `Flow.Fail(Exception)` is not called (it would log at Error also for failures the plugin tolerates) | Proposed | 2026-12-03 |
+| Target frameworks (stage M1) | `net6.0;net8.0;net10.0`; Keyfactor.PKI 6.3.0 on net6.0 | `net8.0;net10.0`; no net6.0 build | Decided (named in the M1 prompt) | 2026-12-03 |
+| Transitive package (stage M1) | Microsoft.Extensions.Logging.Abstractions 8.0.1 | 8.0.2, required by Keyfactor.CAPlugin.Toolkit.Logging 0.1.0-preview.3 | Proposed | 2026-12-03 |
 
 ---
 
