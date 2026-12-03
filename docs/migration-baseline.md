@@ -1703,6 +1703,24 @@ Still not covered by a test that stays: `A product id is required.` for an empty
 `productInfo` in product validation, two parameter names that differ only in case, a parameter name in another case at enrollment, any log
 line, the real Gateway.
 
+Since stage M6 (`dotnet test -c Release --no-build` on 2026-12-03: **622 cases, 608 passed, 14 failed**; 585 before
+the stage): no test was removed, no existing test was touched, and all 585 pass as written. 37 cases were added in
+a new folder, `cscglobal-caplugin.Tests/Conformance/`:
+
+- `CscGlobalConformanceTests`: the toolkit's conformance suite (27 cases, all the toolkit's own), run against the
+  plugin with its real `CscGlobalClient` over a fake CA. **13 pass and 14 fail; the 14 are left failing.** Section
+  16 gives each of them.
+- `FakeCscGlobalCaTests`: 10 cases of the repository's own, through `IAnyCAPlugin` with the real client over the
+  same fake CA, all passing: an order accepted, read, synchronized and revoked, with the seven calls in order;
+  wrong credentials (two); that the log lines of the client and of `RequestManager` reach the logger a test gives
+  the plugin, without the credentials; an order the CA has not issued yet; a record the CA does not have; a second
+  revocation; renew-or-reissue decided and ordered (two); and D25 for a request supplied as PEM.
+
+Now covered that was not: every request of the client answered by something that reads it (method, path, both
+credentials, the JSON body, the `csr` field decoded and signed), and the certificate the plugin hands on parsed as
+one the fake CA signed. Still not covered: the real CA (every answer of the fake CA that the code does not show is
+made up, section 16), the real Gateway, and what section 16 lists as not exercised by the suite.
+
 ---
 
 ## 12. Defects and risks
@@ -1911,6 +1929,9 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Enrollment: a parameter name in another case (**in place since run 5**, found in run 7; section 6.20). Rule 1 is kept: every name that bound still binds | Names were read exactly as declared: `applicant first name` was an unknown parameter and the field was sent as `""` | The hooks are handed the case-insensitive copy, so `applicant first name` fills the field (seen for a new enrollment). By the same copy `applicant last name` opens the renewal and reissue gate (D38), `priorcertsn` is read as the prior serial number and a custom field label matches in any case (not run). The documentation says the parameters are handed on "exactly as the Gateway sent them". No switch | Proposed. Not accepted (owner, 2026-12-03, Q61). Plan: the next toolkit version matches product parameter names in exact case when `CaseSensitiveSettings` is on, which this plugin has on; until the plugin is on that version the difference stays and no test is changed for it | 2026-12-03 |
 | Log lines of product validation (stage M5, run 7). Information `Validated product ID '{id}' configured for AnyGateway` is unchanged | Debug entry and exit lines; Warning `The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping ValidateProductInfo.`; Error `Cannot find product ID {id} in the list of supported CSC Global products` | Information `[validate-product:{id}] begin` and `end ({n} ms)`; Debug `step product-rules OK`; for a refusal Information `[validate-product:{id}] validate-product was refused: {text}`, where there was an Error line; no line for a disabled CA. Two new Information lines for every template validated | Proposed | 2026-12-03 |
 | Toolkit behaviour **not** adopted in M5 run 7; the old behaviour is kept until decided | `ApiKey` and `BearerToken` are annotated with the default `""`. No template parameter is typed, required or checked: any text is accepted for each and sent to the CA as entered, `Term` included. No lifetime range. The hooks read the parameters by name | The toolkit would: show no default (null) for a secret, kept as `""` by the plugin's `GetCAConnectorAnnotations` around the base class's (Q58); bind the template parameters to typed properties and refuse a template or an enrollment whose value does not fit (`The product settings are not valid: Setting 'Term' must be a number (got 'abc').`), or with the plugin's lenient binder log a Warning and go on, and refuse a missing parameter marked `Required` (not used: every property of `CscGlobalProductConfig` is optional text, Q62); check a lifetime parameter against a range from `ConstraintsFor` (not overridden; the base class's answers null); hand the hooks the typed `EnrollContext.ProductSettings` (not read) | Proposed. For the secrets' default (owner, 2026-12-03, Q58): `""` stays for now and the `public new GetCAConnectorAnnotations` wrapper stays until the toolkit honours an annotation default on a secret, planned for the next toolkit version | 2026-12-03 |
+| Test project packages (stage M6). Nothing is added to the plugin project or to what it ships | The test project referenced no toolkit test package | `Keyfactor.CAPlugin.Toolkit.Conformance` and `Keyfactor.CAPlugin.Toolkit.Testing`, both at `$(CAPluginToolkitVersion)` (0.1.0-preview.9), in `Directory.Packages.props` (label `Tests`) and in `CSCGlobalCAPlugin.Tests.csproj`. `Testing.Gateway` is on the feed at preview.9 and is not referenced | Proposed (the conformance package is named by the M6 prompt; the testing package carries `FakeCa`, which the prompt names) | 2026-12-03 |
+| Result of `dotnet test` (stage M6). No production code changed in this stage | 585 cases, all passing | 622 cases, 608 passing, **14 failing**: 14 of the 27 conformance cases, left failing as findings (section 16). The 585 earlier cases and the 10 new cases of the repository's own pass. A build or a workflow that requires `dotnet test` to succeed now fails (Q74) | Proposed | 2026-12-03 |
+| Toolkit behaviour **not** adopted in M6; the plugin is unchanged and the conformance cases that expect it fail (section 16) | Enrollment answers pending (EXTERNALVALIDATION) with the order's UUID and no certificate. A CSR supplied as PEM is re-wrapped with its header and footer (D25). A record id shorter than 36 characters is an `ArgumentException` (Q34) and a 404 from the CA an `HttpRequestException` (Q37). No setting is required (D8, D9) and the shared setting `PageSize` is not declared. A null or empty product is refused (Q51). The explicit `Renew` and `Reissue` types are FAILED `Unhandled enrollment type` (Q52) and both are declared as capabilities. No key rule, no record read before a revocation, no summary appended to the enrollment message (Q48). `integration-manifest.json` lacks `Enabled` and `RenewalWindowDays` (D35) | The suite expects: an enrollment that answers Issued with a certificate; a CSR the CA can read whatever its form; `CaBusinessException` for a record the CA does not have, at lookup and at revocation; a configuration without its connection settings, or with a bad `PageSize`, refused with a configuration error; an order for "the default product"; renewal and reissue either done or not declared; a weak key refused before the CA is called; `operation=enroll` in the result message; a manifest that lists every declared setting | Proposed. Each needs the decision named in section 16 (Q64 to Q73); those that contradict a Decided row (Q34, Q48, Q51, Q52) stay as decided unless the owner reopens them | 2026-12-03 |
 
 ---
 
@@ -1981,3 +2002,185 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q61 | Stage M5, found in run 7, in place since run 5: the base class hands the hooks, and validates, a copy of the product parameters that matches names without regard to case. A parameter name in another case is now read at enrollment (`applicant first name`, and by the same copy `applicant last name`, `priorcertsn`, custom field labels), and two names that differ only in case fail the enrollment and the product validation with `ArgumentException` `An item with the same key has already been added.` Accepted? Can the Gateway send such names? The toolkit's documentation says the parameters reach the hook "exactly as the Gateway sent them". **Answered 2026-12-03: not accepted. The toolkit will match product parameter names in exact case when `CaseSensitiveSettings` is on, in the next toolkit version; until the plugin is on it the rows in section 14 stay Proposed and no test is changed. Whether the Gateway can send such names was not checked.** |
 | Q62 | Stage M5, run 7: `CscGlobalProductConfig` declares every template parameter as optional text, so that the base class's binding can never refuse a template or an enrollment and `Term` is still sent as entered. Should `Term` become a number, or any parameter required? Either would refuse (or, with the lenient binder, warn about) values that are accepted today, and a number cannot have the empty default the annotation has always shown. |
 | Q63 | Stage M5, run 7: the base class compares a product id with the offered names character by character without regard to case; the plugin's product validation used the invariant culture's rules, under which an id with an ignorable character (soft hyphen, zero-width space) matched. Accepted? No stored template is known to hold such an id. |
+| Q64 | Stage M6: the conformance suite's cases require an enrollment to answer Issued with a certificate (`Enrollment did not issue`), while its own end-to-end matrix accepts "Accepted as pending". This plugin always answers pending: CSC issues after validation and the certificate arrives by synchronization or a record lookup. Six cases stop there, among them the check that no secret is logged. Is the suite to get an option for a CA that issues later (toolkit), or are these six accepted as failing for this plugin? The plugin must not be made to answer Issued to pass. |
+| Q65 | Stage M6, D25 measured: for a CSR supplied as PEM with header and footer, `Pemify` puts a line break inside the footer line for roughly half of all request lengths (never inside the header). The fake CA's strict reader refuses those (`The certificate request could not be read.`); a reader that repairs the text accepts them. What does the real CSC API do with such a `csr` value, and in what form does the Gateway send the CSR (Q8)? If the Gateway can send PEM, is D25 to be fixed, and in which stage? |
+| Q66 | Stage M6: for a record the CA does not have, the suite expects `CaBusinessException` from the lookup and from the revocation. Its id (`ffffffffffffffffffff-does-not-exist`, 35 characters) is refused by the plugin as `ArgumentException` before any call (decided, Q34); a 36-character unknown id gives `HttpRequestException` on the fake CA's made-up 404 (Q37, still Proposed). What does CSC answer for an unknown UUID on GET and on PUT revoke, and should either case become a business error? |
+| Q67 | Stage M6: the plugin keeps `GuardRevocations` off and an empty key policy (section 14, "not adopted in M5", Proposed; Q15). The suite has a property to be told of each (`UsesRevocationGuard`, `RefusesWeakKeys`); set to false, the case is not run and is counted as passed. They are left at their defaults, so both cases fail. Decide the two behaviours; if the old behaviour stays, may the two properties be set to false? |
+| Q68 | Stage M6: three conformance cases need a configuration the plugin refuses. The suite's bad value is on the shared setting `PageSize`, which the plugin does not declare (ignored with a Warning), and its "invalid" configuration lacks `CscGlobalUrl`, which is not required (D8, D9). Should `CscGlobalUrl`, `ApiKey` and `BearerToken` become required (a behaviour change: `Initialize` and the validation would refuse what they accept today), and is the suite to accept a plugin-supplied bad value (toolkit)? |
+| Q69 | Stage M6: the matrix row "Enroll with the default product" enrolls without product information and is refused, as decided under Q51. Is that row to be reported as not supported for a plugin that has no default product (toolkit), or is Q51 to be reopened? |
+| Q70 | Stage M6: the matrix rows "Renewal" and "Reissue" use the explicit enrollment types and fail with `Unhandled enrollment type` (D15, decided under Q52). They would be reported as not supported if `Renew` and `Reissue` were taken out of the declared capabilities (section 14, "not adopted in M5 run 6", Proposed). The plugin does renew and reissue, through `RenewOrReissue` with the prior serial number, which the suite cannot reach because it configures the core class without a Gateway certificate reader. Which is wanted? |
+| Q71 | Stage M6: `Results_carry_a_flow_summary_on_success_and_on_failure` expects `operation=enroll` in the result message. `AppendEnrollSummary` is off by the decision under Q48. Does the decision stand (then the case stays failing, or the suite needs to be told), or is the summary to be appended after all? |
+| Q72 | Stage M6: `integration-manifest.json` does not list `Enabled` and `RenewalWindowDays` (D35), and the conformance case that compares it with the declared settings fails. Is stage M7 (the manifest generated from the declarations) the place where that is put right? |
+| Q73 | Stage M6: the fake CSC Global CA answers several things the code and the earlier tests do not show: 401 for wrong credentials, 404 for an unknown path or UUID, 405 for a wrong method, an order ACTIVE at once, a new UUID for a renewal or reissue, a 400 for a second revocation, for an order that is not issued and for a filter it cannot read, and the texts of its dates and refusals (listed in the remarks of `FakeCscGlobalCa`). Each should be checked against the CSC API documentation or the sandbox; none is evidence of what CSC does. |
+| Q74 | Stage M6: `dotnet test` now ends with 14 failed cases, by the rule that a conformance failure is reported and not made green. The repository's workflow (`keyfactor-bootstrap-workflow-v3.yml`, the shared starter workflow) was not read further and not changed; if it runs the tests, it will fail on this branch. Are the failing cases to stay in the default test run until Q64 to Q72 are answered? |
+
+---
+
+## 16. Stage M6: the conformance suite
+
+Done 2026-12-03 on toolkit 0.1.0-preview.9. **No production code changed and no seam was added**: everything
+below is in the test project. No existing test was changed. Nothing was fixed in the plugin, because no failure
+has a fix that section 14 records as Decided, and no failure is caused by the fake CA.
+
+### 16.1 What was added
+
+| File | What it is |
+|---|---|
+| `Directory.Packages.props`, `cscglobal-caplugin.Tests/CSCGlobalCAPlugin.Tests.csproj` | The two test packages (section 14) |
+| `cscglobal-caplugin.Tests/Conformance/CscGlobalConformanceTests.cs` | `CscGlobalConformanceTests : PluginConformanceTests<CscGlobalConfig>`, and `ConformancePlugin`, the plugin class with a logger and a network supplied |
+| `cscglobal-caplugin.Tests/Conformance/FakeCscGlobalCa.cs` | The fake CSC Global CA |
+| `cscglobal-caplugin.Tests/Conformance/ConformanceLogging.cs` | Routes what the client and `RequestManager` log to the logger of the test that built them |
+| `cscglobal-caplugin.Tests/Conformance/FakeCscGlobalCaTests.cs` | 10 cases of the repository's own that prove the fake CA and its wiring through `IAnyCAPlugin` |
+
+What the suite is given: `CreatePlugin` (a `ConformancePlugin`), `ValidConfig` (`CscGlobalUrl`
+`https://csc-global.conformance.test`, `ApiKey`, `BearerToken`), `SecretValues` (the two credentials),
+`IntegrationManifestPath` (the `integration-manifest.json` at the root of the repository) and `MatrixReportPath`
+(`conformance-matrix.md` in the build output, which git ignores). `SupportsRevocation`, `RefusesWeakKeys`,
+`UsesRevocationGuard` and `MatrixRevocationReasons` are left at the suite's defaults (Q67).
+
+### 16.2 The fake CA and how it is wired
+
+The fake CA is an HTTP handler (the toolkit's `ScriptedHandler`) that answers the seven calls `CscGlobalClient`
+makes, and signs with the toolkit's `FakeCa` (an issuing key made in memory for each test; no real credential or
+key is involved). The two credentials are random text made for each test instance.
+
+Wiring, with seams that were already there: `ConformancePlugin` derives from `CSCGlobalCAPlugin`, overrides
+`CreateLogger` only, and sets the internal `ClientFactory` to
+`config => new CscGlobalClient(config, ca.Handler, noWait)` (the internal constructor the client's own tests use;
+`noWait` leaves out the wait between the attempts of a GET). So the released plugin class, its hooks, its
+`RequestManager` and the real client build every request and read every response; only the socket is replaced.
+
+| Call | What the fake CA does |
+|---|---|
+| any | 401 unless `Authorization: Bearer {token}` and `apikey: {key}` are both the instance's; 404 for another path; 405 for another method |
+| `POST /dbs/api/v2/tls/registration` | Reads the JSON body, decodes `csr` from base64, adds a header and footer if the text has none, signs it, stores the order, answers `result` with `status.code` `SUBMITTED` and a new UUID. 400 `{code, description, value}` for a `certificateType` outside 0 to 9 or a CSR it cannot read |
+| `POST …/renewal`, `POST …/reissue` | The same, for a known UUID, with a new UUID for the new order; 400 for an unknown one |
+| `GET …/certificate/{uuid}` | The record, with `certificate` = base64 of the leaf and the root as PEM when issued; 404 for an unknown UUID |
+| `GET …/certificate?filter=…` | `meta.numResults` and `results` for `status=in=(…)` and the optional `effectiveDate=ge=yyyy/MM/dd`; 400 for another filter |
+| `PUT …/revoke/{uuid}` | Marks the order and the certificate revoked, answers `revokeSuccess`; 400 for an unknown UUID, an order not issued, or one already revoked |
+| `GET /dbs/api/v2/admin/customfields` | The list a test sets (empty by default) |
+
+Two switches for tests: `IssueAtOnce` (default true; false leaves an order without a certificate) and
+`RepairsBrokenCsrText` (default false: a CSR whose text is not valid PEM is refused, which is how D25 shows).
+Paths, methods, headers, field names and the shape of the 400 body are the ones the client and the earlier tests
+show. Everything else is made up and is listed in the class remarks and in Q73.
+
+`CscGlobalClient` and `RequestManager` take their loggers from the static `Keyfactor.Logging.LogHandler` when
+they are constructed, so the logger the suite hands the plugin does not reach them. `ConformanceLogging` installs
+itself once as `LogHandler.Factory` and hands out the logger of the capture the constructing thread is in, and a
+logger that writes nothing otherwise, which is what the default factory does. Without it the suite's secret check
+would not see the client's lines.
+
+### 16.3 Result
+
+27 conformance cases: **13 passed, 14 failed, none skipped**. The suite has no skip: a case that does not apply
+returns at once and is counted as passed (marked N/A below). Only the matrix has a "not supported" outcome. The
+set of failing cases was the same in every run; the message of the cases that stop at enrollment alternates
+between `did not issue: Order Successfully Created…` and `…The certificate request could not be read.`, because
+the suite's CSR differs in length from run to run and D25 breaks some lengths.
+
+Cause classes: (i) plugin behaviour recorded in this baseline; (ii) an M5 switch that keeps old behaviour; (iii)
+a limit of the fake CA; (iv) a problem of the toolkit or the suite.
+
+| # | Conformance case | Result | Cause |
+|---|---|---|---|
+| 1 | `A_cancelled_operation_throws_cancellation…` | Passed | |
+| 2 | `Annotations_have_unique_names_descriptions_and_hidden_secrets` | Passed | |
+| 3 | `Connection_validation_works_on_a_plugin_that_was_never_configured` | Passed | |
+| 4 | `Disabled_plugin_pings_and_refuses_enrollment_with_a_clear_message` | Passed | |
+| 5 | `Garbage_request_fails_with_a_readable_message` | Passed | |
+| 6 | `Generated_documentation_names_every_setting_and_never_a_secret_default` | Passed | |
+| 7 | `Invalid_configuration_reports_every_problem_at_once` | Passed | |
+| 8 | `Operations_a_plugin_does_not_declare_fail_with_a_capability_error` | Passed (N/A: every capability is declared) | |
+| 9 | `Operations_before_configuration_fail_with_a_configuration_error_not_a_crash` | Passed | |
+| 10 | `Ping_succeeds_against_the_backend` | Passed | |
+| 11 | `Product_ids_are_unique_and_every_product_validates` | Passed | |
+| 12 | `Renewal_and_reissue_are_either_implemented_or_refused_never_sent_as_a_new_order` | Passed (both are refused: FAILED `Unhandled enrollment type`; `RenewOrReissue` without a prior serial number is refused) | |
+| 13 | `Unknown_product_is_rejected_by_name` | Passed | |
+| 14 | `Enrollment_issues_a_parseable_certificate` | **Failed** | (i) section 6.6: pending by design; (iv) no option for a CA that issues later; (i) D25 for some CSR lengths |
+| 15 | `Record_lookup_follows_the_certificate_through_revocation` | **Failed** | As 14: stops at its enrollment |
+| 16 | `Revocation_is_audited_with_an_attempt_and_an_outcome` | **Failed** | As 14 |
+| 17 | `Synchronization_emits_issued_certificates_and_finishes` | **Failed** | As 14 |
+| 18 | `Secrets_never_appear_in_logs` | **Failed** | As 14; the secret check itself is never reached |
+| 19 | `Results_carry_a_flow_summary_on_success_and_on_failure` | **Failed** | As 14, and behind it (ii) `AppendEnrollSummary` off, Decided (Q48) |
+| 20 | `Weak_keys_are_refused_before_the_CA_is_called` | **Failed** | (ii) empty key policy, Proposed ("not adopted in M5 run 5") |
+| 21 | `Revoking_a_record_the_ca_does_not_know_is_refused_and_revoking_twice_succeeds` | **Failed** | (i) `ArgumentException` for a 35-character id, Decided (Q34); (ii) `GuardRevocations` off, Proposed ("not adopted in M5 run 3") |
+| 22 | `Unknown_record_is_a_business_error` | **Failed** | (i) Decided (Q34); for a 36-character id, Proposed ("not adopted in M5 run 2", Q37) |
+| 23 | `Configuring_again_replaces_the_configuration_and_a_bad_one_disables_use_until_fixed` | **Failed** | (ii) shared settings removed ("not adopted in M2", Proposed); (i) D8, D9; (iv) the bad value is fixed to `PageSize` |
+| 24 | `Operations_on_an_invalid_configuration_throw_a_configuration_error` | **Failed** | As 23 |
+| 25 | `Connection_validation_reports_a_bad_value_and_leaves_the_plugin_unchanged` | **Failed** | As 23 |
+| 26 | `The_integration_manifest_lists_exactly_the_settings_the_plugin_declares` | **Failed** | (i) D35 |
+| 27 | `The_end_to_end_matrix_has_no_failures` | **Failed** | See the matrix below |
+
+The end-to-end matrix (written to `conformance-matrix.md` in the build output): 2 passed, 9 failed, 0 not
+supported.
+
+| Matrix row | Outcome | Why |
+|---|---|---|
+| Enroll without SANs | Passed | "Accepted as pending" |
+| Inventory | Passed | |
+| Enroll with several SANs | Failed | (i) D25: the CSR text is broken; passes on a fake CA that repairs it |
+| Enroll with the default product | Failed | (i) refused, `carries no product information…`, Decided (Q51); (iv) cannot be turned off |
+| Renewal, Reissue | Failed (2) | (i) D15, `Unhandled enrollment type`, Decided (Q52); "not supported" if the two capabilities were not declared (Proposed, "not adopted in M5 run 6") |
+| Revoke, five reasons | Failed (5) | `Could not issue a certificate to revoke`: D25, then the pending answer as in case 14 |
+
+### 16.4 What stands behind the first failure
+
+Measured with temporary variants of the test plugin and of the fake CA, which were removed again; no variant is
+in the repository and none changed production code. They show what a case would do if its first obstacle were
+gone, so that a decision is not taken on the first message alone.
+
+| Variant | Effect |
+|---|---|
+| Fake CA that repairs a broken CSR text | The same cases fail; only the alternating message and the matrix row "several SANs" change |
+| `RefusesWeakKeys` and `UsesRevocationGuard` set to false | Cases 20 and 21 are not run and are counted as passed |
+| Strict settings binding in place of the lenient one | No change to cases 23 to 25 |
+| Enrollment made to answer Issued with the certificate, on the repairing fake CA | Cases 14 to 18 pass, the secret check included, with the client's and `RequestManager`'s lines captured; case 19 fails on the missing `operation=enroll` and passes with the summary on; the matrix keeps only the default product, Renewal and Reissue |
+| All M5 switches at the toolkit's defaults, and issuing | Still failing: 21, 22, 23 to 25, 26 and the matrix (default product, Renewal, Reissue) |
+
+### 16.5 Findings and the decision each needs
+
+1. **The suite's cases need an issued certificate; the plugin answers pending** (cases 14 to 19, matrix
+   "Revoke"). Recorded behaviour, not a defect. Decision: Q64 (a toolkit option, or accept the failures).
+2. **D25 is real for PEM input** (case 14 intermittently, matrix "several SANs" and "Revoke"). About half of all
+   request lengths are sent with a line break inside the footer. Pinned by
+   `ARequestSuppliedAsPem_IsSentWithALineBreakInsideItsFooterForSomeLengths_AndOnlyARepairingCaReadsThose`.
+   Decision: Q65, Q8.
+3. **Unknown record** (cases 21, 22). Decision: Q66; it touches the Decided answer to Q34.
+4. **Old-behaviour switches** (cases 20, 21). Decision: Q67.
+5. **No required setting, no `PageSize`** (cases 23 to 25). Decision: Q68.
+6. **Default product** (matrix). Decision: Q69; it touches the Decided answer to Q51.
+7. **Explicit Renew and Reissue** (matrix). Decision: Q70; it touches the Decided answer to Q52.
+8. **No summary in the result message** (case 19). Decision: Q71; it touches the Decided answer to Q48.
+9. **Manifest** (case 26). Decision: Q72; expected to close in stage M7.
+10. **The default test run is red.** Decision: Q74.
+
+The secret check (case 18) does not reach its assertion. In the variant where it does it passes, and
+`WhatTheClientAndTheRequestManagerLog_ReachesTheLoggerGivenToThePlugin_WithoutTheCredentials` asserts the same
+for the released behaviour on the paths it runs. That is not a proof for every path.
+
+### 16.6 What the suite does not exercise
+
+It drives the toolkit's core class (`Configure`, the core operations), not `IAnyCAPlugin`. Not reached: the
+Gateway's `Initialize` and its handling of null arguments and of the supplied names (D34); the plugin's
+`GetCAConnectorAnnotations` wrapper (Q58); the mapping to the Gateway's status numbers; renewal and reissue
+through `RenewOrReissue` with a prior serial number (there is no certificate reader); pending orders and domain
+validation; custom fields. The earlier tests and `FakeCscGlobalCaTests` cover part of these.
+
+### 16.7 Toolkit and suite gaps
+
+- The XML documentation of the conformance and testing packages has no text for any case, for
+  `SupportsRevocation`, for the `FakeCa` constructor (its argument is a common name, not a distinguished name) or
+  what `Sign` throws, for `ScriptedHandler`, `RecordedRequest`, `CsrFactory`, `IssuedCertificate` or
+  `ListLogger.Contains`, and it carries no signatures or parameter names. **Signatures were therefore read from
+  the metadata of the package assemblies (reflection over names and types)**; no toolkit source and no method
+  body was read. The README inside the packages points to documents that are not shipped.
+- A case that does not apply cannot be told from one that passed.
+- The cases require Issued where the matrix accepts pending (Q64).
+- The invalid-configuration cases are tied to `PageSize` and to a missing connection setting (Q68); the
+  unknown-record id is fixed at 35 characters (Q66); the "default product" row cannot be turned off (Q69).
+- The suite configures the core class, so a Gateway plugin's wrapper and certificate reader are outside it.
+- The suite's expectations contradict four Decided rows of this plugin (Q34, Q48, Q51, Q52).
+- The suite's CSR differs in length between runs, so a length-dependent defect shows as an alternating message.
+- There is no helper for capturing loggers taken from the static `LogHandler`.
+- `Testing.Gateway` was not in the package cache; it is on the feed at preview.9 (Q3).
