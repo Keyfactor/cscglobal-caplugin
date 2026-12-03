@@ -351,13 +351,13 @@ public class CscGlobalConfigTests
     }
 
     [Fact]
-    public void EverySettingTheBinderKnows_IsEitherOfferedOrCoveredAsNotOffered()
+    public void EverySettingTheBinderKnows_IsOneThePluginOffers()
     {
-        // Fails when a toolkit update adds a shared setting, so that it is not offered to operators unnoticed.
+        // The shared settings the plugin never offered are removed from the schema with SettingOverride. This fails when a
+        // toolkit update adds a shared setting that has no override yet, so that it is not offered to operators unnoticed.
         var known = SettingSchema.For<CscGlobalConfig>().Select(d => d.Key).OrderBy(k => k, StringComparer.Ordinal);
-        var covered = CscGlobalConfig.OfferedSettings.Concat(SharedSettingsNotOffered.Select(row => (string)row[0]))
-            .OrderBy(k => k, StringComparer.Ordinal);
-        Assert.Equal(covered, known);
+        var offered = CscGlobalConfig.OfferedSettings.OrderBy(k => k, StringComparer.Ordinal);
+        Assert.Equal(offered, known);
     }
 
     // ---------------------------------------------------------------------
