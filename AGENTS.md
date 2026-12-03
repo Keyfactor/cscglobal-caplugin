@@ -70,7 +70,8 @@ These are not negotiable. If one of them blocks you, stop and say so; do not wor
 | Revocation reasons | a `RevocationReasonMap<T>` |
 | A request id of several parts, or an old id format | `CaRequestId`, with an adapter such as `FixedWidthRequestIdAdapter` for ids already stored |
 | A certificate, chain or bundle in any order | `CertificateChain.Parse` |
-| Step-by-step flow logging | the toolkit's `Flow` (the base class starts one for every hook) |
+| Step-by-step flow logging | the toolkit's `Flow`, from `FlowLogger.Begin` (the base class starts one for every hook): `Step`, timed `Step`/`StepAsync`, `FailStep`, `Skip`, `Branch` |
+| The step-by-step summary shown to a requester or operator | `Flow.DetailedSummary()` for text with line breaks, `Flow.SummaryEntries()` for a list such as the enrollment context |
 | The renew-or-reissue decision | `RenewalPolicy.Decide`, from an override of `ResolveRenewOrReissue`; override `ResolveRenewOrReissueAsync` when the decision needs a call to the CA or the Gateway |
 | Information for the requester beside the status message (validation records, steps) | `EnrollOutcome.WithContext(entries)`; it reaches Command as the enrollment context |
 | Template parameters the plugin did not declare, and the previous certificate's serial | `ctx.ProductParameters` |
