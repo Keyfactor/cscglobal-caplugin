@@ -214,7 +214,7 @@ when it is null (P:248). No truncation.
 
 The `Substring` calls are gone. A stored id is read in one place, `cscglobal-caplugin/StoredRequestId.cs`, with the
 toolkit's `CaRequestId.TryParse` and a `FixedWidthRequestIdAdapter(36)` for the ids already stored
-(Keyfactor.CAPlugin.Toolkit.Pki 0.1.0-preview.7). **No result changed**: for every id the UUID read is its first 36
+(Keyfactor.CAPlugin.Toolkit.Pki 0.1.0-preview.8). **No result changed**: for every id the UUID read is its first 36
 characters, and an id that is null, empty or shorter than 36 characters is refused, as before.
 
 | Stored format | Read as | Before |
@@ -452,30 +452,48 @@ Tests: TP:706, 945, TRM:237-288, TRM:715-760, TC:188-239.
 Get single record and synchronize still decode the CA's `certificate` field themselves (base64 of text; ASCII in the
 one, UTF-8 with cleaning in the other, D27). What they then did with the text, the plugin's own parser (two regular
 expressions, `ExtractCertificates`, `FindLeaf`, `GetDecodedLength`), is replaced by the toolkit's
-`CertificateChain.Parse(string)` and `EndEntityBase64` (Keyfactor.CAPlugin.Toolkit.Pki 0.1.0-preview.7), inside the
+`CertificateChain.Parse(string)` and `EndEntityBase64` (Keyfactor.CAPlugin.Toolkit.Pki 0.1.0-preview.8), inside the
 same public method `GetEndEntityCertificate`.
 
 `CertificateChain.Parse` throws where the old parser answered. The old answers are kept by
-`GetEndEntityCertificate`, with toolkit calls only (`PemHelpers.SplitCertificates`, then `CertificateChain.Parse` on
-each block and on the leading blocks):
+`GetEndEntityCertificate`, with toolkit calls only. As it is since toolkit 0.1.0-preview.8 (2026-12-03):
+`CertificateChain.Parse(text)` first; when it refuses, `PemHelpers.SplitCertificates(text, skipUnreadable: true)` gives
+the blocks that hold a certificate, and `CertificateChain.TryParse` on the leading blocks finds the first certificate
+that can be the end-entity (D28). On preview.7 the plugin tested each block itself with `CertificateChain.Parse` and
+caught every exception.
 
-| Text | `CertificateChain.Parse` alone | Old parser, and the plugin now |
+| Text | `CertificateChain.Parse` alone (preview.8) | Old parser, and the plugin now |
 |---|---|---|
 | Null, empty, blank | `CaPluginException` "The CA returned no certificate data." | `""` |
 | Text that is neither PEM nor base64 | `CaPluginException` | `""` |
 | PEM text with no complete `CERTIFICATE` block (no END line, another label) | `CaPluginException` | `""` |
-| One block whose text is not base64 | `FormatException` (not documented) | `""` |
-| One block that is empty, or base64 that is not a certificate | `CryptographicException` (not documented) | `""` |
+| One block whose text is not base64 | `CaPluginException` (preview.7: `FormatException`) | `""` |
+| One block of base64 that is not a certificate | `CaPluginException` (preview.7: `CryptographicException`) | `""` |
+| One block with nothing in it | **`CryptographicException`, still**, against the documentation; see below | `""` |
 | Several certificates that could each be the end-entity (two unrelated ones; two under one CA) | `CaPluginException` "…could each be the end-entity certificate…" | The first of them in the text (D28) |
-| A certificate beside a block that is empty or is not a certificate | `CryptographicException` | The certificate |
+| A certificate beside a block that is not base64 or is not a certificate | `CaPluginException`; with `skipUnreadableBlocks` the certificate | The certificate |
+| A certificate beside a block with nothing in it | **`CryptographicException`, still**, with and without `skipUnreadableBlocks` | The certificate |
 | One certificate; a chain in any order; CRLF or no line breaks; text around the blocks; the same certificate twice; a byte order mark | The end-entity certificate | The same |
 
-Two answers changed (Proposed, section 14); no test from before the stage covered either:
+**One workaround is left, for a `CERTIFICATE` block with nothing in it.** Toolkit 0.1.0-preview.8 documents
+`CaPluginException` as the only exception of `CertificateChain.Parse` for bad input, and `TryParse` as answering false
+for whatever `Parse` refuses. Measured on preview.8 for such a block, alone or beside a certificate: `Parse`,
+`Parse(text, true)`, `TryParse` and `TryParse(text, out chain, true)` all throw `CryptographicException`, and
+`PemHelpers.SplitCertificates` returns the block as if it held a certificate, with and without `skipUnreadable`. So
+`GetEndEntityCertificate` still catches `CryptographicException` beside `CaPluginException`, and still tests each block
+the toolkit returns (`HoldsACertificate`). Both can go when the toolkit treats an empty block as unreadable (Q28).
+
+One answer changed (Proposed, section 14); no test from before the stage covered it:
 
 | Text | Old parser | The plugin now |
 |---|---|---|
 | Base64 DER without PEM lines; a PKCS#7 bundle in base64; PEM with indented lines or with blanks in place of line breaks | `""`: no PEM block was found, so synchronize skipped the record and get single record returned no certificate | The certificate, because `CertificateChain.Parse` reads these forms |
-| A certificate beside a block whose text is not base64 | The certificate; the bad block was skipped | `""`: `CertificateChain.Parse` and `PemHelpers.SplitCertificates` both throw `FormatException` for the whole text, so it cannot be taken apart with the toolkit |
+
+One answer changed in stage M4 and is the old one again since 2026-12-03 (toolkit 0.1.0-preview.8):
+
+| Text | Old parser | Stage M4 on preview.7 | The plugin now |
+|---|---|---|---|
+| A certificate beside a block whose text is not base64 | The certificate; the bad block was skipped | `""`: `CertificateChain.Parse` and `PemHelpers.SplitCertificates` both threw `FormatException` for the whole text | The certificate again: `PemHelpers.SplitCertificates(text, skipUnreadable: true)` leaves the bad block out |
 
 Tests: the eight `GetEndEntityCertificate_*` tests in TP are unchanged and pass;
 `cscglobal-caplugin.Tests/CertificateChainTests.cs` gives the same inputs, and more, to `CertificateChain.Parse` and to
@@ -499,7 +517,7 @@ single record (P:139) and synchronize (P:226).
 Tests: TRM:348-363 (the four words, `SOMETHING_ELSE`, null). Case variants are not tested.
 
 **Since stage M4.** The switch statement is a toolkit `StatusMap` (`RequestManager.Statuses`,
-Keyfactor.CAPlugin.Toolkit.Abstractions 0.1.0-preview.7): `ACTIVE` is `CertStatus.Issued`, `Initial` and `Pending` are
+Keyfactor.CAPlugin.Toolkit.Abstractions 0.1.0-preview.8): `ACTIVE` is `CertStatus.Issued`, `Initial` and `Pending` are
 `CertStatus.Pending`, `REVOKED` is `CertStatus.Revoked`, and the default is `CertStatus.Failed`. **Every result in the
 table above is unchanged**, including the Warning for an unknown word. Two things are done by the plugin around the map:
 
@@ -582,7 +600,7 @@ What the client logs:
 ### 9.1 Since stage M3
 
 The tables above describe the client before stage M3. It is now built on the toolkit's `HttpClientBuilder` and
-`JsonApiClient` (Keyfactor.CAPlugin.Toolkit.Http 0.1.0-preview.7). The endpoints, paths and query strings are unchanged.
+`JsonApiClient` (Keyfactor.CAPlugin.Toolkit.Http 0.1.0-preview.8). The endpoints, paths and query strings are unchanged.
 This section was corrected at the start of stage M4 from `cscglobal-caplugin/Client/CscGlobalClient.cs` as committed in
 `eee902f`: it had described the client of stage M3 on preview.5, which held two `HttpClient`s and a handler that
 restored four things. `C:n` in this section is a line of that file as it is now.
@@ -700,6 +718,15 @@ Since stage M4 (`dotnet test` on 2026-12-03: **490 passed**, from 349 before the
  Now covered, from the list above: status words in another case; `Initial` and `Pending` through get single record;
 a request id longer than 36 characters on every path. Still not covered: the real CA; whether the CA ever sends a
 certificate in a form other than PEM text; a status word the CA sends that the tests do not name.
+
+Since toolkit 0.1.0-preview.8 (`dotnet test` on 2026-12-03: **490 passed**, the same count): no test was added or
+removed. In `CertificateChainTests` the assertions about which exception the **toolkit** throws were changed to
+`CaPluginException` for a block that is not base64, a block that is not a certificate, a certificate beside a block
+that is not a certificate, and line breaks written as backslash n; the two for a block with nothing in it still say
+`CryptographicException`, because that is what preview.8 throws (section 6.13). One assertion about the **plugin**
+changed: for a certificate beside a block of bad base64 it expects the certificate, the old parser's answer, where
+stage M4 had it expect `""`; the test is renamed
+`BadBase64BesideACertificate_ToolkitThrowsUnlessToldToSkip_PluginAnswersTheCertificateAsTheOldParserDid`.
 
 ---
 
@@ -840,11 +867,12 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Cancellation during synchronize (stage M3) | The Gateway's token was looked at only between records | It is also passed to the list request: cancelling while the CA is answering ends the request with `OperationCanceledException` | Proposed | 2026-12-03 |
 | Toolkit packages (stage M4) | Keyfactor.CAPlugin.Toolkit.Abstractions arrived only through the other toolkit packages; Keyfactor.CAPlugin.Toolkit.Pki was not referenced | Both referenced by the plugin at 0.1.0-preview.7 (`StatusMap` is in Abstractions; `CaRequestId` and `CertificateChain` are in Pki). Pki depends on Abstractions only, so no other package or version changed: Keyfactor.PKI stays 8.1.1 and the Gateway SDK 3.1.0. The toolkit's Gateway, Core and Testing packages are not referenced | Decided (named in the M4 prompt) | 2026-12-03 |
 | Certificate forms the old parser did not read (stage M4, section 6.13) | Base64 DER without PEM lines, a PKCS#7 bundle in base64, PEM with indented lines or with blanks in place of line breaks: no certificate found. Synchronize skipped the record with a Warning; get single record returned an empty certificate | `CertificateChain.Parse` reads them: synchronize queues the record and get single record returns the certificate. There is no switch to refuse them, and refusing them would need the plugin's own PEM matching again | Proposed | 2026-12-03 |
-| A certificate beside a block whose text is not base64 (stage M4, section 6.13) | The bad block was skipped with a Warning and the certificate beside it was used | No certificate: `""`, so synchronize skips the record with a Warning and get single record returns an empty certificate. The toolkit cannot take such text apart (`PemHelpers.SplitCertificates` throws `FormatException`) | Proposed | 2026-12-03 |
-| Log lines of certificate parsing (stage M4). `Empty PEM input.` (Warning) and `End-entity certificate exported successfully.` (Trace) are unchanged | Trace `Imported certificate: Subject='…', Issuer='…'` for each certificate and `Skipping empty PEM block.`; Warning `Invalid Base64 inside a PEM block; skipping this block.`, `DER payload failed to parse as X509; skipping this block.`, `Unexpected error while parsing a PEM block; skipping this block.`, `Could not determine end-entity certificate from the provided chain.`; Error `Failed to export end-entity certificate.`; Warning `No valid certificate blocks found in input.` without an exception | None of the per-block lines. Warning `No valid certificate blocks found in input.` now carries the toolkit's exception and is written for every text that yields no certificate. New Warning `The certificate text was not a single clean chain ({the toolkit's reason}); using the first certificate in it that can be the end-entity.` when the old answer was kept for text the toolkit refuses | Proposed | 2026-12-03 |
-| Toolkit behaviour **not** adopted in M4; the old result is kept until decided | Status words matched exactly: `active`, `PENDING`, ` ACTIVE` are FAILED (11) (D29). `Initial` is INITIALIZED (20) and `Pending` INPROCESS (30). A stored id is read as its first 36 characters whatever follows, and refused when shorter. Text without a certificate gives `""`; several possible end-entity certificates give the first (D28); a block that is empty or not a certificate is skipped | The toolkit would: match a status word without regard to case and to blanks around it, so those three would be GENERATED (40), INPROCESS and GENERATED, and such records would be synchronized; know one pending state only; read a stored id shorter than 36 characters as one part and not refuse it; split a stored id at any pipe; throw `CaPluginException` for text without a certificate and for several possible end-entity certificates, and `FormatException` or `CryptographicException` for a block that holds no certificate | Proposed | 2026-12-03 |
+| A certificate beside a block whose text is not base64 (stage M4, section 6.13). **No longer a change: removed 2026-12-03.** With toolkit 0.1.0-preview.8 the plugin skips the bad block (`skipUnreadable`) and uses the certificate beside it, as the old parser did. Only the Warning differs, see the next row | The bad block was skipped with a Warning and the certificate beside it was used | On preview.7 only: no certificate, `""`, so synchronize skipped the record with a Warning and get single record returned an empty certificate; the toolkit could not take such text apart (`PemHelpers.SplitCertificates` threw `FormatException`) | Proposed; removed 2026-12-03, no longer a change | 2026-12-03 |
+| Log lines of certificate parsing (stage M4). `Empty PEM input.` (Warning) and `End-entity certificate exported successfully.` (Trace) are unchanged | Trace `Imported certificate: Subject='…', Issuer='…'` for each certificate and `Skipping empty PEM block.`; Warning `Invalid Base64 inside a PEM block; skipping this block.`, `DER payload failed to parse as X509; skipping this block.`, `Unexpected error while parsing a PEM block; skipping this block.`, `Could not determine end-entity certificate from the provided chain.`; Error `Failed to export end-entity certificate.`; Warning `No valid certificate blocks found in input.` without an exception | None of the per-block lines. Warning `No valid certificate blocks found in input.` now carries the toolkit's exception and is written for every text that yields no certificate. New Warning `The certificate text was not a single clean chain ({the toolkit's reason}); using the first certificate in it that can be the end-entity.` when the old answer was kept for text the toolkit refuses; since toolkit 0.1.0-preview.8 that includes a certificate beside a block of bad base64 | Proposed | 2026-12-03 |
+| Toolkit behaviour **not** adopted in M4; the old result is kept until decided | Status words matched exactly: `active`, `PENDING`, ` ACTIVE` are FAILED (11) (D29). `Initial` is INITIALIZED (20) and `Pending` INPROCESS (30). A stored id is read as its first 36 characters whatever follows, and refused when shorter. Text without a certificate gives `""`; several possible end-entity certificates give the first (D28); a block that is empty or not a certificate is skipped | The toolkit would: match a status word without regard to case and to blanks around it, so those three would be GENERATED (40), INPROCESS and GENERATED, and such records would be synchronized; know one pending state only; read a stored id shorter than 36 characters as one part and not refuse it; split a stored id at any pipe; throw `CaPluginException` for text without a certificate, for several possible end-entity certificates and (since 0.1.0-preview.8; before, `FormatException` or `CryptographicException`) for a block that is not base64 or not a certificate, and still `CryptographicException` for a block with nothing in it | Proposed | 2026-12-03 |
 | Toolkit behaviour **not** adopted in M3; the old request is kept until decided | Body text as Newtonsoft writes it; null properties sent; revoke PUT with an empty `text/plain; charset=utf-8` body; no `User-Agent`; `Accept`, `Authorization`, `apikey` in that order; a path in `CscGlobalUrl` not sent; blanks around the bearer token dropped | The toolkit would: escape `+ & < > '` and every character outside ASCII in the body as `\uXXXX` (`JsonApiClient`); leave null properties out (`ApiJson.Serialize`); send the PUT with no content and no `Content-Type`; add `User-Agent: CAPlugin-Toolkit/0.1`; send `Authorization` and `apikey` before `Accept`; append the request path to a path in the URL; send the bearer token with its blanks | Proposed | 2026-12-03 |
 | Order of the request headers | `Accept`, `Authorization`, `apikey` | `Authorization`, `apikey`, `Accept`. Same headers, same values | Decided | 2026-12-03 |
+| Toolkit packages (after stage M4) | 0.1.0-preview.7 | 0.1.0-preview.8, every toolkit package; no change to other package versions. The certificate parsing workarounds of stage M4 became `CertificateChain.TryParse` and `PemHelpers.SplitCertificates(text, skipUnreadable: true)`, except for an empty block (section 6.13, Q28). `GatewayStatusCode` is not used before stage M5 | Decided (named in the prompt) | 2026-12-03 |
 | Minimum Gateway SDK (before stage M5) | Keyfactor.AnyGateway.IAnyCAPlugin 3.1.0, Keyfactor.PKI 8.1.1 | Keyfactor.AnyGateway.IAnyCAPlugin 3.3.0, Keyfactor.PKI 8.3.1, which the toolkit's Gateway package needs. Builds with no new warnings and all 490 tests pass unchanged. A breaking change for the changelog: the plugin needs a Gateway that loads these versions. Which Gateway version that is has not been checked, and the manifest still names `24.2.0` (Q2) | Decided | 2026-12-03 |
 
 ---
@@ -879,5 +907,6 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q24 | May `ApiKey` and `BearerToken` now accept `env:` and `file:` references (`Sources`), since the client reads them from the settings class? They are still declared `Literal`. |
 | Q25 | Does the CSC API ever return the `certificate` field as anything but base64 of PEM text (bare base64 DER, PKCS#7)? Since stage M4 such a record would be synchronized where it was skipped (section 6.13). |
 | Q26 | Should a status word in another case, or with blanks around it, be accepted as the toolkit's `StatusMap` does (D29, Q10)? Until decided the plugin refuses it as before. |
-| Q27 | From stage M5 the base class works with `CertStatus`, which has one pending state. Must get single record keep reporting INITIALIZED (20) for `Initial` and INPROCESS (30) for `Pending`, and does the toolkit's Gateway package offer a way to? |
+| Q27 | From stage M5 the base class works with `CertStatus`, which has one pending state. Must get single record keep reporting INITIALIZED (20) for `Initial` and INPROCESS (30) for `Pending`, and does the toolkit's Gateway package offer a way to? Toolkit 0.1.0-preview.8 documents `GatewayStatusCode` on `CaCertificateRecord` and `EnrollOutcome` for this; not used before stage M5. |
+| Q28 | Toolkit 0.1.0-preview.8: a `CERTIFICATE` block with nothing in it makes `CertificateChain.Parse` and `TryParse` throw `CryptographicException`, with and without `skipUnreadableBlocks`, and `PemHelpers.SplitCertificates` returns it as a certificate. The documentation says `CaPluginException` only, false from `TryParse`, and that an unreadable block is skipped. Is that to be corrected in the toolkit? Until then the plugin keeps one catch and one per-block test for it (section 6.13). |
 

@@ -76,10 +76,11 @@ These are not negotiable. If one of them blocks you, stop and say so; do not wor
 | A body the plugin serialized itself, to keep null fields or exact text, or an empty body | `ApiRequest.RawBody` (and `RawContentType`) |
 | No User-Agent header | `HttpOptions.UserAgent = null` |
 | Typed JSON | `ApiJson.Deserialize<T>`, `ApiJson.Serialize` |
-| The CA's status words | a `StatusMap` |
+| The CA's status words | a `StatusMap` (ignores case and surrounding blanks; an unknown word or null gives `Default`) |
+| A Gateway status number the plugin has always reported that `CertStatus` does not give, such as two numbers for two kinds of waiting | `GatewayStatusCode` on `CaCertificateRecord` and `EnrollOutcome`, with `Status` still set |
 | Revocation reasons | a `RevocationReasonMap<T>` |
 | A request id of several parts, or an old id format | `CaRequestId`, with an adapter such as `FixedWidthRequestIdAdapter` for ids already stored |
-| A certificate, chain or bundle in any order | `CertificateChain.Parse` |
+| A certificate, chain or bundle in any order | `CertificateChain.Parse`; `CertificateChain.TryParse` where the old code reported "no certificate" instead of failing; `skipUnreadableBlocks: true` only where the old code kept the good certificate beside a damaged block |
 | Step-by-step flow logging | the toolkit's `Flow`, from `FlowLogger.Begin` (the base class starts one for every hook): `Step`, timed `Step`/`StepAsync`, `FailStep`, `Skip`, `Branch` |
 | The step-by-step summary shown to a requester or operator | `Flow.DetailedSummary()` for text with line breaks, `Flow.SummaryEntries()` for a list such as the enrollment context |
 | The renew-or-reissue decision | `RenewalPolicy.Decide`, from an override of `ResolveRenewOrReissue`; override `ResolveRenewOrReissueAsync` when the decision needs a call to the CA or the Gateway |

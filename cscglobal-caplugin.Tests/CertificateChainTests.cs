@@ -160,10 +160,9 @@ public class CertificateChainTests
     }
 
     [Fact]
-    public void OldInput_MalformedBase64Block_ToolkitThrowsAnExceptionItDoesNotDocument_PluginStillAnswersEmpty()
+    public void OldInput_MalformedBase64Block_ToolkitThrows_PluginStillAnswersEmpty()
     {
-        // The toolkit documents CaPluginException for "no certificate"; this one comes out as FormatException.
-        Assert.Throws<FormatException>(() => CertificateChain.Parse(MalformedBlock));
+        Assert.Throws<CaPluginException>(() => CertificateChain.Parse(MalformedBlock));
         Assert.Equal("", Plugin(MalformedBlock));
     }
 
@@ -175,9 +174,9 @@ public class CertificateChainTests
     }
 
     [Fact]
-    public void OldInput_ValidBase64ButNotACertificate_ToolkitThrowsAnExceptionItDoesNotDocument_PluginStillAnswersEmpty()
+    public void OldInput_ValidBase64ButNotACertificate_ToolkitThrows_PluginStillAnswersEmpty()
     {
-        Assert.Throws<CryptographicException>(() => CertificateChain.Parse(NotACertificateBlock));
+        Assert.Throws<CaPluginException>(() => CertificateChain.Parse(NotACertificateBlock));
         Assert.Equal("", Plugin(NotACertificateBlock));
     }
 
@@ -244,12 +243,12 @@ public class CertificateChainTests
         new object[] { "a leaf and an unrelated self-signed certificate", Pem(Leaf) + Pem(A), "throws CaPluginException", Leaf.Subject },
         new object[] { "an unrelated self-signed certificate, a leaf and its CA", Pem(A) + Pem(Leaf) + Pem(Intermediate), "throws CaPluginException", A.Subject },
         // A block that holds no certificate next to one that does: the old parser skipped the bad block.
-        new object[] { "a leaf, then a block that is not a certificate", Pem(Leaf) + NotACertificateBlock, "throws CryptographicException", Leaf.Subject },
+        new object[] { "a leaf, then a block that is not a certificate", Pem(Leaf) + NotACertificateBlock, "throws CaPluginException", Leaf.Subject },
         new object[] { "a leaf, then an empty block", Pem(Leaf) + EmptyBlock, "throws CryptographicException", Leaf.Subject },
         // No certificate at all: the old parser answered "".
         new object[] { "a block without its END line", Pem(Leaf).Replace("-----END CERTIFICATE-----", ""), "throws CaPluginException", "" },
         new object[] { "a TRUSTED CERTIFICATE block", Pem(Leaf).Replace("CERTIFICATE", "TRUSTED CERTIFICATE"), "throws CaPluginException", "" },
-        new object[] { "line breaks written as backslash n", Pem(Leaf).Replace("\n", "\\n"), "throws FormatException", "" },
+        new object[] { "line breaks written as backslash n", Pem(Leaf).Replace("\n", "\\n"), "throws CaPluginException", "" },
         new object[] { "text that is neither PEM nor base64", "not a valid pem block at all", "throws CaPluginException", "" }
     };
 
@@ -262,8 +261,9 @@ public class CertificateChainTests
     }
 
     // ---------------------------------------------------------------------
-    // The two places the plugin's answer changed in stage M4. Both are recorded as Proposed in the baseline. No
-    // test from before the stage covered these inputs.
+    // The one place the plugin's answer changed in stage M4, recorded as Proposed in the baseline, and after it the
+    // one that changed in stage M4 and was restored with toolkit 0.1.0-preview.8. No test from before the stage
+    // covered these inputs.
     // ---------------------------------------------------------------------
 
     public static IEnumerable<object[]> ToolkitReadsWhatTheOldParserDidNot() => new[]
@@ -296,17 +296,17 @@ public class CertificateChainTests
 
     /// <summary>
     ///     The old parser skipped a block whose text is not base64 and answered with the certificate beside it. The
-    ///     toolkit throws FormatException from <see cref="CertificateChain.Parse(string)" /> and from
-    ///     <see cref="PemHelpers.SplitCertificates" /> alike, so the text cannot be taken apart with the toolkit, and
-    ///     the plugin now answers "".
+    ///     toolkit refuses the whole text from <see cref="CertificateChain.Parse(string)" /> and from
+    ///     <see cref="PemHelpers.SplitCertificates(string)" /> unless it is told to skip a block it cannot read; the
+    ///     plugin tells it to, and answers the certificate as the old parser did.
     /// </summary>
     [Theory]
     [MemberData(nameof(BadBase64BesideACertificate))]
-    public void Difference_BadBase64BesideACertificate_OldParserAnsweredTheCertificate_PluginNowAnswersEmpty(string what, string text)
+    public void BadBase64BesideACertificate_ToolkitThrowsUnlessToldToSkip_PluginAnswersTheCertificateAsTheOldParserDid(string what, string text)
     {
-        Assert.Throws<FormatException>(() => CertificateChain.Parse(text));
-        Assert.Throws<FormatException>(() => PemHelpers.SplitCertificates(text));
-        Assert.True("" == Plugin(text), what);
+        Assert.Throws<CaPluginException>(() => CertificateChain.Parse(text));
+        Assert.Throws<CaPluginException>(() => PemHelpers.SplitCertificates(text));
+        Assert.True(Leaf.Subject == Plugin(text), $"{what}: plugin gave {Plugin(text)}");
     }
 
     // ---------------------------------------------------------------------

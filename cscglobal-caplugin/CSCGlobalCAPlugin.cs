@@ -6,6 +6,7 @@
 // and limitations under the License.
 
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Keyfactor.AnyGateway.Extensions;
@@ -883,10 +884,10 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
             Logger.LogTrace("End-entity certificate exported successfully.");
             return chain.EndEntityBase64;
         }
-        catch (Exception refused)
+        catch (Exception refused) when (refused is CaPluginException or CryptographicException)
         {
-            // Documented: CaPluginException. Seen as well: FormatException and CryptographicException, for a
-            // CERTIFICATE block that does not hold a certificate.
+            // Documented since toolkit 0.1.0-preview.8: CaPluginException only. Still seen with it:
+            // CryptographicException, for a CERTIFICATE block with nothing in it.
             var certificate = FirstEndEntityOrEmpty(pemChain);
             if (certificate.Length == 0)
                 Logger.LogWarning(refused, "No valid certificate blocks found in input.");
@@ -899,37 +900,27 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
 
     /// <summary>
     ///     What the plugin has always answered for text <see cref="CertificateChain.Parse(string)" /> refuses: blocks
-    ///     that do not hold a certificate are left out, and when several certificates could each be the end-entity
-    ///     the first of them in the text is used (defect D28). "" when no block holds a certificate.
+    ///     that cannot be read (not base64, or not a certificate) are left out, and when several certificates could
+    ///     each be the end-entity the first of them in the text is used (defect D28). "" when no block holds a
+    ///     certificate.
     /// </summary>
     /// <remarks>
-    ///     One answer is not kept. <see cref="PemHelpers.SplitCertificates" /> throws for a block whose text is not
-    ///     base64, so such a block can no longer be left out: the answer is "" where it was the certificate beside it.
+    ///     <see cref="PemHelpers.SplitCertificates(string, bool)" /> leaves out a block that is not base64 or not a
+    ///     certificate. With toolkit 0.1.0-preview.8 it still returns a block with nothing in it, so
+    ///     <see cref="HoldsACertificate" /> leaves that one out.
     /// </remarks>
-
     private static string FirstEndEntityOrEmpty(string pemChain)
     {
-        List<string> readable;
-        try
-        {
-            readable = PemHelpers.SplitCertificates(pemChain).Where(HoldsACertificate).ToList();
-        }
-        catch (Exception)
-        {
-            return string.Empty;
-        }
+        var readable = PemHelpers.SplitCertificates(pemChain, skipUnreadable: true).Where(HoldsACertificate).ToList();
 
         // The longest leading run of certificates with one end-entity among them ends at the first candidate.
+        // While there is still more than one candidate, try without the last certificate.
         for (var count = readable.Count; count > 0; count--)
-            try
-            {
-                using var chain = CertificateChain.Parse(string.Join("\n", readable.Take(count)));
-                return chain.EndEntityBase64;
-            }
-            catch (CaPluginException)
-            {
-                // Still more than one candidate: try without the last certificate.
-            }
+            if (CertificateChain.TryParse(string.Join("\n", readable.Take(count)), out var chain) && chain != null)
+                using (chain)
+                {
+                    return chain.EndEntityBase64;
+                }
 
         return string.Empty;
     }
@@ -938,11 +929,13 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
     {
         try
         {
-            using var one = CertificateChain.Parse(pemBlock);
+            if (!CertificateChain.TryParse(pemBlock, out var one) || one == null) return false;
+            one.Dispose();
             return true;
         }
-        catch (Exception)
+        catch (CryptographicException)
         {
+            // An empty CERTIFICATE block: TryParse throws for it where it is documented to answer false.
             return false;
         }
     }
