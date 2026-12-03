@@ -86,7 +86,9 @@ dotnet test.
 ```text
 Read AGENTS.md and docs/migration-baseline.md. Rebuild the CA client on HttpClientBuilder and JsonApiClient: same
 paths, same fields, same headers, async all the way with a CancellationToken, no hand-written retry and no blocking
-wait. Keep the client's interface where the tests depend on it, changing it only as far as async needs. Check each log
+wait. Switch retries off (ApiRequest.Retry = false) for every call that creates or changes something at the CA unless
+the baseline says the CA treats a repeat as harmless. Send bodies the old code serialized itself as ApiRequest.RawBody
+so the bytes do not change. Compare the bytes on the wire before and after for each call and say how you did it. Keep the client's interface where the tests depend on it, changing it only as far as async needs. Check each log
 line that prints a request or response body against rule 7. Compare the retry behaviour with the baseline and list every
 difference. Run dotnet build and dotnet test.
 ```

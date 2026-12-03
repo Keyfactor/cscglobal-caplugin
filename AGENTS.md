@@ -63,10 +63,18 @@ These are not negotiable. If one of them blocks you, stop and say so; do not wor
 | Settings | a class deriving from `PluginConfigBase` with `[Setting]` on each property; `Aliases` for an old name |
 | A shared setting from `PluginConfigBase` the plugin names differently, defaults differently, shows as another type, or never offered | `[SettingOverride(nameof(PageSize), Name = ..., Default = ..., AnnotationType = ..., Remove = ...)]` on the settings class |
 | Keeping a malformed value from refusing the whole configuration, as the old parsing did | `new ConfigBinder { Lenient = true }`; from stage M5, override `LenientSettings` on the plugin class |
+| The order settings are listed in, when operators are used to one | `[SettingOrder("First", "Second", ...)]` on the settings class |
+| A default shown to the Gateway that differs from the one bound | `SettingOverride(..., AnnotationDefault = "5")`; `Default = ""` shows an empty default |
+| Knowing which values a lenient binder ignored | `BindResult.Refused` |
+| Keys that must match the setting's name in exact case | `new ConfigBinder { CaseSensitiveKeys = true }` |
 | Settings other plugins share | `[SettingGroup]` with `RequesterFields`, `OrganizationFields`, `ValidityFields`, `RenewalFields` |
 | An HTTP client | `HttpClientBuilder.Build(options, logger, handler)` |
 | JSON calls | `JsonApiClient`; it throws `CaApiException` with a redacted excerpt |
 | An API key or token header | `HeaderAuthenticator`; `BearerAuthenticator` for a token that is refreshed |
+| More than one credential on each request | `CompositeAuthenticator(first, second)` |
+| A call that must not be sent twice (an order, a renewal) | `JsonApiClient.SendAsync(new ApiRequest(method, path, operation) { Retry = false })` |
+| A body the plugin serialized itself, to keep null fields or exact text, or an empty body | `ApiRequest.RawBody` (and `RawContentType`) |
+| No User-Agent header | `HttpOptions.UserAgent = null` |
 | Typed JSON | `ApiJson.Deserialize<T>`, `ApiJson.Serialize` |
 | The CA's status words | a `StatusMap` |
 | Revocation reasons | a `RevocationReasonMap<T>` |
