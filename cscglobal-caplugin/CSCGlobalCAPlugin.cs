@@ -64,38 +64,19 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         _certificateDataReader = certificateDataReader ?? throw new ArgumentNullException(nameof(certificateDataReader));
         Config = configProvider;
 
-        Enabled = true; // default
-        if (configProvider.CAConnectionData.TryGetValue(Constants.Enabled, out var enabledObj))
-        {
-            if (bool.TryParse(enabledObj?.ToString(), out var parsed))
-                Enabled = parsed;
-            else
-                Logger.LogWarning($"Could not parse {Constants.Enabled} value '{enabledObj}' as a bool; defaulting to true");
-        }
+        var bound = CscGlobalConfig.Bind(configProvider.CAConnectionData, Logger);
+
+        Enabled = bound.Config.Enabled;
         Logger.LogInformation("CA is {State}.", Enabled ? "Enabled" : "Disabled");
 
-        if (configProvider.CAConnectionData.ContainsKey(Constants.SyncFilterDays))
+        // As before, a missing or refused value leaves SyncFilterDays as it was; Synchronize then looks back 5 days.
+        if (bound.Supplied.Contains(Constants.SyncFilterDays))
         {
-            var syncFilterDaysStr = configProvider.CAConnectionData[Constants.SyncFilterDays]?.ToString();
-            if (int.TryParse(syncFilterDaysStr, out var syncFilterDays))
-            {
-                SyncFilterDays = syncFilterDays;
-                Logger.LogDebug($"SyncFilterDays configured to {SyncFilterDays} days");
-            }
-            else
-            {
-                Logger.LogWarning($"Could not parse {Constants.SyncFilterDays} value '{syncFilterDaysStr}' as an integer; using default");
-            }
+            SyncFilterDays = bound.Config.SyncFilterDays;
+            Logger.LogDebug($"SyncFilterDays configured to {SyncFilterDays} days");
         }
 
-        RenewalWindowDays = 30; // default
-        if (configProvider.CAConnectionData.TryGetValue(Constants.RenewalWindowDays, out var renewalWindowObj))
-        {
-            if (int.TryParse(renewalWindowObj?.ToString(), out var renewalWindowDays) && renewalWindowDays > 0)
-                RenewalWindowDays = renewalWindowDays;
-            else
-                Logger.LogWarning($"Could not parse {Constants.RenewalWindowDays} value '{renewalWindowObj}' as a positive integer; using default of {RenewalWindowDays} days");
-        }
+        RenewalWindowDays = bound.Config.RenewalWindowDays;
         Logger.LogDebug("RenewalWindowDays configured to {Days} days", RenewalWindowDays);
 
         Logger.LogInformation("CSCGlobalCAPlugin initialized successfully");
@@ -172,7 +153,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
             }
             else
             {
-                var filterDays = SyncFilterDays > 0 ? SyncFilterDays : 5;
+                var filterDays = SyncFilterDays > 0 ? SyncFilterDays : CscGlobalConfig.SyncFilterDaysWhenUnset;
                 var filterDate = DateTime.Today.Subtract(TimeSpan.FromDays(filterDays));
                 var dateFilter = filterDate.ToString("yyyy/MM/dd");
                 Logger.LogInformation($"Performing incremental sync with expiration date filter: {dateFilter}");
@@ -629,11 +610,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         // Honor the Enabled flag from the incoming connectionInfo (which may differ from
         // Initialize's snapshot when the operator is currently editing the CA). If disabled,
         // skip validation so the CA can be saved without valid credentials.
-        var incomingEnabled = true;
-        if (connectionInfo != null &&
-            connectionInfo.TryGetValue(Constants.Enabled, out var enabledObj) &&
-            bool.TryParse(enabledObj?.ToString(), out var parsed))
-            incomingEnabled = parsed;
+        var incomingEnabled = CscGlobalConfig.Bind(connectionInfo, Logger).Config.Enabled;
 
         if (!incomingEnabled)
         {
@@ -653,11 +630,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
 
         // Honor the Enabled flag from the incoming connectionInfo. If the CA is disabled, skip
         // validation so a template can be saved on a disabled CA (pre-configuration workflow).
-        var incomingEnabled = true;
-        if (connectionInfo != null &&
-            connectionInfo.TryGetValue(Constants.Enabled, out var enabledObj) &&
-            bool.TryParse(enabledObj?.ToString(), out var parsed))
-            incomingEnabled = parsed;
+        var incomingEnabled = CscGlobalConfig.Bind(connectionInfo, Logger).Config.Enabled;
 
         if (!incomingEnabled)
         {
@@ -685,58 +658,14 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
     //done
     public Dictionary<string, PropertyConfigInfo> GetCAConnectorAnnotations()
     {
-        return new Dictionary<string, PropertyConfigInfo>
+        return CscGlobalConfig.ConnectorAnnotations().ToDictionary(a => a.Name, a => new PropertyConfigInfo
         {
-            [Constants.Enabled] = new()
-            {
-                Comments = "Whether the CA is enabled. When false, Enroll/Revoke/Synchronize/Ping reject or skip cleanly instead of calling the CSC Global API. Default is true.",
-                Hidden = false,
-                DefaultValue = "true",
-                Type = "String"
-            },
-            [Constants.CscGlobalUrl] = new()
-            {
-                Comments = "CSCGlobal API URL",
-                Hidden = false,
-                DefaultValue = "",
-                Type = "String"
-            },
-            [Constants.CscGlobalApiKey] = new()
-            {
-                Comments = "CSCGlobal API Key",
-                Hidden = true,
-                DefaultValue = "",
-                Type = "String"
-            },
-            [Constants.BearerToken] = new()
-            {
-                Comments = "CSCGlobal Bearer Token",
-                Hidden = true,
-                DefaultValue = "",
-                Type = "String"
-            },
-            [Constants.DefaultPageSize] = new()
-            {
-                Comments = "Default page size for use with the API. Default is 100",
-                Hidden = false,
-                DefaultValue = "100",
-                Type = "String"
-            },
-            [Constants.SyncFilterDays] = new()
-            {
-                Comments = "Number of days from today to filter certificates by expiration date during incremental sync.",
-                Hidden = false,
-                DefaultValue = "5",
-                Type = "Number"
-            },
-            [Constants.RenewalWindowDays] = new()
-            {
-                Comments = "Number of days before the annual order expiry within which a RenewOrReissue triggers a paid Renewal rather than a free Reissue. Default is 30.",
-                Hidden = false,
-                DefaultValue = "30",
-                Type = "Number"
-            }
-        };
+            Comments = a.Description,
+            Hidden = a.Hidden,
+            // The toolkit gives null for a setting without a default; the Gateway has always been given "".
+            DefaultValue = a.DefaultValue ?? string.Empty,
+            Type = a.Type
+        });
     }
 
     //done
