@@ -1,0 +1,327 @@
+{
+  "$id": "https://keyfactor.github.io/integration-manifest-schema.json",
+  "title": "Keyfactor Integration",
+  "description": "A Keyfactor Platform Integration",
+  "$schema": "http://json-schema.org/draft-04/schema#",
+  "type": "object",
+  "properties": {
+    "name": {
+      "description": "The name of the integration, excluding the type",
+      "type": "string"
+    },
+    "integration_type": {
+      "description": "Type of integration.  This should be one of the following: orchestrator, windows-orchestrator, iot-orchestrator, orchestrator-registration, registration-handler, ca-gateway, approval-handler, metadata, alert-handler, api-client, pam, or terraform",
+      "type": "string",
+      "enum": [
+        "orchestrator",
+        "windows-orchestrator",
+        "orchestrator-registration",
+        "iot-orchestrator",
+        "registration-handler",
+        "ca-gateway",
+        "anyca-plugin",
+        "approval-handler",
+        "metadata",
+        "alert-handler",
+        "api-client",
+        "pam",
+        "terraform"
+      ]
+    },
+    "description": {
+      "description": "A high level description of the integration",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status of the integration.  This should be one of the following: prototype, pilot, production",
+      "type": "string",
+      "enum": [
+        "prototype",
+        "pilot",
+        "production"
+      ]
+    },
+    "link_github": {
+      "description": "Generate link to GitHub repository when generating the Integration Catalog",
+      "type": "boolean"
+    },
+    "update_catalog": {
+      "description": "Generate an entry in the Integration Catalog",
+      "type": "boolean"
+    },
+    "winSupport": {
+      "description": "Description of Windows platform-specific notes",
+      "type": "string"
+    },
+    "linSupport": {
+      "description": "Description of Windows platform-specific notes",
+      "type": "string"
+    },
+    "support_level": {
+      "description": "Level of support effort",
+      "type": "string",
+      "enum": [
+        "community",
+        "kf-community",
+        "kf-supported"
+      ]
+    },
+    "release_dir": {
+      "description": "location of folder or filename(s) for built binaries",
+      "type": "string"
+    },
+    "pamRegDLL": {
+      "description": "location of folder or filename(s) for PAM configuration/installation/registration",
+      "type": "string"
+    },
+    "about": {
+      "description": "Various capability information for an integration type",
+      "type": "object",
+      "properties": {
+        "orchestrator": {
+          "type": "object",
+          "properties": {
+            "UOFramework": {
+              "description": "If present, this will be displayed in the readme as the minimum version of the Universal Orchestrator Framework required to run the integration",
+              "type": "string"
+            },
+            "keyfactor_platform_version": {
+              "description": "Keyfactor Command Platform minimum version",
+              "type": "string"
+            },
+            "pam_support": {
+              "description": "additional readme-src stub added for orchestrators that support pam types",
+              "type": "boolean"
+            },
+            "win": {
+              "description": "Windows capabilities",
+              "type": "object",
+              "properties": {
+                "supportsManagementAdd": {
+                  "type": "boolean"
+                },
+                "supportsManagementRemove": {
+                  "type": "boolean"
+                },
+                "supportsCreateStore": {
+                  "type": "boolean"
+                },
+                "supportsDiscovery": {
+                  "type": "boolean"
+                },
+                "supportsReenrollment": {
+                  "type": "boolean"
+                },
+                "supportsInventory": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "linux": {
+              "description": "Linux capabilities",
+              "type": "object",
+              "properties": {
+                "supportsManagementAdd": {
+                  "type": "boolean"
+                },
+                "supportsManagementRemove": {
+                  "type": "boolean"
+                },
+                "supportsCreateStore": {
+                  "type": "boolean"
+                },
+                "supportsDiscovery": {
+                  "type": "boolean"
+                },
+                "supportsReenrollment": {
+                  "type": "boolean"
+                },
+                "supportsInventory": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "store_types": {
+              "description": "List of store types supported by the integration",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "Name": {
+                    "type": "string"
+                  },
+                  "ShortName": {
+                    "type": "string"
+                  },
+                  "Capability": {
+                    "type": "string"
+                  },
+                  "LocalStore": {
+                    "type": "boolean"
+                  },
+                  "SupportedOperations": {
+                    "type": "object",
+                    "properties": {
+                      "Add": {
+                        "type": "boolean"
+                      },
+                      "Remove": {
+                        "type": "boolean"
+                      },
+                      "Enrollment": {
+                        "type": "boolean"
+                      },
+                      "Discovery": {
+                        "type": "boolean"
+                      },
+                      "Inventory": {
+                        "type": "boolean"
+                      }
+                    }
+                  },
+                  "Properties": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "Name": {
+                          "type": "string"
+                        },
+                        "DisplayName": {
+                          "type": "string"
+                        },
+                        "Type": {
+                          "type": "string"
+                        },
+                        "DependsOn": {
+                          "type": "string"
+                        },
+                        "DefaultValue": {
+                          "type": "string"
+                        },
+                        "Required": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  },
+                  "EntryParameters": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "Name": {
+                          "type": "string"
+                        },
+                        "DisplayName": {
+                          "type": "string"
+                        },
+                        "Type": {
+                          "type": "string"
+                        },
+                        "RequiredWhen": {
+                          "type": "object",
+                          "properties": {
+                            "HasPrivateKey": {
+                              "type": "boolean"
+                            },
+                            "OnAdd": {
+                              "type": "boolean"
+                            },
+                            "OnRemove": {
+                              "type": "boolean"
+                            },
+                            "OnReenrollment": {
+                              "type": "boolean"
+                            }
+                          }
+                        },
+                        "DefaultValue": {
+                          "type": "string"
+                        },
+                        "DependsOn": {
+                          "type": "string"
+                        },
+                        "Options": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "PasswordOptions": {
+                    "type": "object",
+                    "EntrySupported": {
+                      "type": "boolean"
+                    },
+                    "StoreRequired": {
+                      "type": "boolean"
+                    },
+                    "Style": {
+                      "type": "string",
+                      "values": "Default|Custom"
+                    }
+                  },
+                  "StorePathType": {
+                    "type": "string"
+                  },
+                  "StorePathValue": {
+                    "type": "string"
+                  },
+                  "PrivateKeyAllowed": {
+                    "type": "string",
+                    "values": "Required|Optional|Forbidden"
+                  },
+                  "JobProperties": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "ServerRequired": {
+                    "type": "boolean"
+                  },
+                  "PowerShell": {
+                    "type": "boolean"
+                  },
+                  "BlueprintAllowed": {
+                    "type": "boolean"
+                  },
+                  "CustomAliasAllowed": {
+                    "type": "string",
+                    "values": "Required|Optional|Forbidden"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "pam": {
+          "type": "object",
+          "properties": {
+            "assemblyName": {
+              "type": "string"
+            },
+            "providerName": {
+              "type": "string"
+            },
+            "fullyQualifiedClassName": {
+              "type": "string"
+            },
+            "dbName": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "required": [
+    "name",
+    "integration_type",
+    "status",
+    "description",
+    "support_level",
+    "release_dir"
+  ]
+}
+  

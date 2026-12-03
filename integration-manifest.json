@@ -1,109 +1,116 @@
 {
-    "$schema": "https://keyfactor.github.io/integration-manifest-schema.json",
-    "integration_type": "anyca-plugin",
-    "name": "CSCGlobal CAPlugin REST Gateway Plugin",
-    "support_level": "kf-supported",
-    "status": "pilot",
-    "link_github": true,
-    "status": "production",
-    "update_catalog": true,
-    "description": "CSCGlobal CAPlugin for the AnyCA REST Gateway framework",
-    "gateway_framework": "24.2.0",
-    "release_project": "cscglobal-caplugin/CSCGlobalCAPlugin.csproj",
-    "release_dir": "cscglobal-caplugin/bin/Release",
-    "about": {
-        "carest": {
-            "ca_plugin_config": [
-                {
-                    "name": "CscGlobalUrl",
-                    "description": "CSCGlobal API URL"
-                },
-                {
-                    "name": "ApiKey",
-                    "description": "CSCGlobal API Key"
-                },
-                {
-                    "name": "BearerToken",
-                    "description": "CSCGlobal Bearer Token"
-                },
-                {
-                    "name": "DefaultPageSize",
-                    "description": "Default page size for use with the API. Default is 100"
-                },
-                {
-                    "name": "SyncFilterDays",
-                    "description": "Number of days from today to filter certificates by expiration date during incremental sync."
-                }
-            ],
-            "enrollment_config": [
-                {
-                    "name": "Term",
-                    "description": "OPTIONAL: Certificate term (e.g. 12 or 24 months)"
-                },
-                {
-                    "name": "Applicant First Name",
-                    "description": "OPTIONAL: Applicant First Name"
-                },
-                {
-                    "name": "Applicant Last Name",
-                    "description": "OPTIONAL: Applicant Last Name"
-                },
-                {
-                    "name": "Applicant Email Address",
-                    "description": "OPTIONAL: Applicant Email Address"
-                },
-                {
-                    "name": "Applicant Phone",
-                    "description": "OPTIONAL: Applicant Phone (+nn.nnnnnnnn)"
-                },
-                {
-                    "name": "Domain Control Validation Method",
-                    "description": "OPTIONAL: Domain Control Validation Method (e.g. EMAIL)"
-                },
-                {
-                    "name": "Organization Contact",
-                    "description": "OPTIONAL: Organization Contact (selected from CSC configuration)"
-                },
-                {
-                    "name": "Business Unit",
-                    "description": "OPTIONAL: Business Unit (selected from CSC configuration)"
-                },
-                {
-                    "name": "Notification Email(s) Comma Separated",
-                    "description": "OPTIONAL: Notification Email(s), comma separated"
-                },
-                {
-                    "name": "CN DCV Email",
-                    "description": "OPTIONAL: CN DCV Email (e.g. admin@yourdomain.com)"
-                },
-                {
-                    "name": "Organization Country",
-                    "description": "OPTIONAL: Organization Country"
-                },
-                {
-                    "name": "Addtl Sans Comma Separated DCV Emails",
-                    "description": "OPTIONAL: Additional SANs DCV Emails, comma separated"
-                }
-            ],
-            "product_ids": [
-                "CSC TrustedSecure OV",
-                "CSC TrustedSecure OV Wildcard",
-                "CSC TrustedSecure OV, Multiple Names",
-                "CSC TrustedSecure EV",
-                "CSC TrustedSecure DV",
-                "CSC TrustedSecure DV Wildcard",
-                "CSC TrustedSecure DV, Multiple Names",
-                "CSC TrustedSecure EV, Multiple Names",
-                "CSC TrustedSecure OV Wildcard, Multiple Names",
-                "CSC TrustedSecure DV Wildcard, Multiple Names",
-                "CSC TrustedSecure Premium Certificate",
-                "CSC TrustedSecure EV Certificate",
-                "CSC TrustedSecure UC Certificate",
-                "CSC TrustedSecure Premium Wildcard Certificate",
-                "CSC TrustedSecure Domain Validated SSL",
-                "CSC Trusted Secure Domain Validated Wildcard SSL",
-                "CSC Trusted Secure Domain Validated UC Certificate"
-            ]
+  "$schema": "https://keyfactor.github.io/integration-manifest-schema.json",
+  "integration_type": "anyca-plugin",
+  "name": "CSCGlobal CAPlugin REST Gateway Plugin",
+  "support_level": "kf-supported",
+  "link_github": true,
+  "status": "production",
+  "update_catalog": true,
+  "description": "CSCGlobal CAPlugin for the AnyCA REST Gateway framework",
+  "gateway_framework": "24.2.0",
+  "release_project": "cscglobal-caplugin/CSCGlobalCAPlugin.csproj",
+  "release_dir": "cscglobal-caplugin/bin/Release",
+  "about": {
+    "carest": {
+      "ca_plugin_config": [
+        {
+          "name": "Enabled",
+          "description": "Enables or disables the plugin. When false the CA record can be saved before credentials exist; Ping and Synchronize skip, Enroll and Revoke fail with a clear message."
+        },
+        {
+          "name": "CscGlobalUrl",
+          "description": "Base address of the CSC Global API, for example https://apis.cscglobal.com. Give the scheme and host only: the plugin adds the /dbs/api/v2/... paths itself. CSC supplies the address together with the API key."
+        },
+        {
+          "name": "ApiKey",
+          "description": "API key issued by CSC Global for the account, sent as the 'apikey' header on every request. Replace it here when CSC issues a new key. Secret. Accepts the value itself (least preferred)."
+        },
+        {
+          "name": "BearerToken",
+          "description": "Bearer token issued by CSC Global for the account, sent as 'Authorization: Bearer <token>' on every request. The plugin does not refresh it: replace it here when it expires or is revoked. Secret. Accepts the value itself (least preferred)."
+        },
+        {
+          "name": "DefaultPageSize",
+          "description": "Not used: the plugin reads the certificate list in a single request. Kept so existing CA records still load; changing it has no effect."
+        },
+        {
+          "name": "SyncFilterDays",
+          "description": "Days to look back on an incremental synchronization: certificates whose effective date at CSC is within this many days before today are read. Whole number. Blank, 0 or a value that is not a whole number of 0 or more uses 5. A full synchronization ignores it."
+        },
+        {
+          "name": "RenewalWindowDays",
+          "description": "Days before the end of the one-year CSC order within which a renew-or-reissue request is sent as a paid renewal; earlier than that it is sent as a free reissue under the same order. Whole number, 1 or more. A value that is not is ignored and 30 is used."
         }
+      ],
+      "enrollment_config": [
+        {
+          "name": "Term",
+          "description": "OPTIONAL: Certificate term (e.g. 12 or 24 months)"
+        },
+        {
+          "name": "Applicant First Name",
+          "description": "OPTIONAL: Applicant First Name"
+        },
+        {
+          "name": "Applicant Last Name",
+          "description": "OPTIONAL: Applicant Last Name"
+        },
+        {
+          "name": "Applicant Email Address",
+          "description": "OPTIONAL: Applicant Email Address"
+        },
+        {
+          "name": "Applicant Phone",
+          "description": "OPTIONAL: Applicant Phone (+nn.nnnnnnnn)"
+        },
+        {
+          "name": "Domain Control Validation Method",
+          "description": "OPTIONAL: Domain Control Validation Method (e.g. EMAIL)"
+        },
+        {
+          "name": "Organization Contact",
+          "description": "OPTIONAL: Organization Contact (selected from CSC configuration)"
+        },
+        {
+          "name": "Business Unit",
+          "description": "OPTIONAL: Business Unit (selected from CSC configuration)"
+        },
+        {
+          "name": "Notification Email(s) Comma Separated",
+          "description": "OPTIONAL: Notification Email(s), comma separated"
+        },
+        {
+          "name": "CN DCV Email",
+          "description": "OPTIONAL: CN DCV Email (e.g. admin@yourdomain.com)"
+        },
+        {
+          "name": "Organization Country",
+          "description": "OPTIONAL: Organization Country"
+        },
+        {
+          "name": "Addtl Sans Comma Separated DCV Emails",
+          "description": "OPTIONAL: Additional SANs DCV Emails, comma separated"
+        }
+      ],
+      "product_ids": [
+        "CSC TrustedSecure OV",
+        "CSC TrustedSecure OV Wildcard",
+        "CSC TrustedSecure OV, Multiple Names",
+        "CSC TrustedSecure EV",
+        "CSC TrustedSecure DV",
+        "CSC TrustedSecure DV Wildcard",
+        "CSC TrustedSecure DV, Multiple Names",
+        "CSC TrustedSecure EV, Multiple Names",
+        "CSC TrustedSecure OV Wildcard, Multiple Names",
+        "CSC TrustedSecure DV Wildcard, Multiple Names",
+        "CSC TrustedSecure Premium Certificate",
+        "CSC TrustedSecure Premium Wildcard Certificate",
+        "CSC TrustedSecure UC Certificate",
+        "CSC TrustedSecure EV Certificate",
+        "CSC TrustedSecure Domain Validated SSL",
+        "CSC Trusted Secure Domain Validated Wildcard SSL",
+        "CSC Trusted Secure Domain Validated UC Certificate"
+      ]
     }
+  }
 }

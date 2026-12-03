@@ -24,6 +24,10 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
     "Days to look back on an incremental synchronization: certificates whose effective date at CSC is within " +
     "this many days before today are read. Whole number. Blank, 0 or a value that is not a whole number of 0 " +
     "or more uses 5. A full synchronization ignores it.")]
+// The Gateway has always been shown an empty default for the two secrets. Only what is shown: binding is not
+// affected, and a secret's real default is never shown.
+[SettingOverride(nameof(ApiKey), AnnotationDefault = "")]
+[SettingOverride(nameof(BearerToken), AnnotationDefault = "")]
 [SettingOverride(nameof(PageSize), Remove = true)]
 [SettingOverride(nameof(ForceCompleteSync), Remove = true)]
 [SettingOverride(nameof(IgnoreExpired), Remove = true)]

@@ -1,3 +1,30 @@
+Unreleased
+
+Breaking changes
+- .NET 6 is no longer supported. The plugin is built for .NET 8 and .NET 10 only; there is no net6.0 folder in the release. A Gateway that runs on .NET 6 cannot load this version.
+- The plugin now needs a Gateway that loads Keyfactor.AnyGateway.IAnyCAPlugin 3.3.0 and Keyfactor.PKI 8.3.1 (previously 3.1.0 and 8.1.1). Check your AnyCA Gateway REST version before upgrading.
+
+Changed
+- The plugin now uses the Keyfactor.CAPlugin.Toolkit libraries (0.1.0-preview.10). They ship in the plugin folder next to CSCGlobalCAPlugin.dll: install the whole folder, not the plugin DLL alone.
+- The descriptions of the CA connection settings shown by the Gateway have been rewritten to say what each setting does and what values it accepts. The setting names, their order, types and defaults are unchanged.
+- Read-only calls to CSC (get certificate, list certificates, custom fields) are now retried, up to 4 attempts, after a 408, 429, 502, 503 or 504 response or a connection failure. Orders, renewals, reissues and revocations are still sent once and never repeated. Each call now has a 100 second limit that covers all of its attempts.
+- Request headers are sent in the order Authorization, apikey, Accept. The headers and their values are unchanged.
+- When a request to CSC fails, the Gateway now receives the underlying error for a record lookup or a revocation, with its cause, instead of a generic error whose text began "Error Occurred getting single cert" or "Revoke Failed with message".
+- A failed enrollment, renewal or reissue caused by an error while calling CSC or the Gateway now has a status message of the form "operation=enroll; step=...; code=...; detail=..." in place of the step summary followed by "Enrollment failed: ...". Successful requests, and the refusals the plugin has always made itself (for example a renewal without a prior certificate serial number), keep their previous messages.
+- When the CA is disabled (Enabled = false): enrollment and revocation are refused with "The CA plugin is disabled (Enabled=false). Enable it in the CA configuration."; a record lookup is refused with the same message; synchronization is skipped and says so in the log at Information level instead of Warning.
+- An enrollment is now refused before anything is sent to CSC when the CSR cannot be read or its signature does not verify, when the subject is not a valid distinguished name, or when the request carries neither a product ID nor any parameters. The status message says which.
+- The enrollment types Renew and Reissue, when the Gateway sends them explicitly, now return a FAILED result "Unhandled enrollment type ..." instead of no result. Renewal and reissue through "renew or reissue" work as before. Any other enrollment type the plugin does not know is handled as a new enrollment.
+- Saving a certificate template with a product ID the plugin does not offer is now refused with "Unknown product '<id>'. Available products: ...", and a template without a product ID with "A product id is required.". This check is now also made when the CA is disabled.
+- A record lookup for an order that has no certificate yet now returns no certificate rather than an empty text.
+
+Fixed
+- The plugin no longer creates a new HTTP client, which was never released, for every call to CSC. One client is kept per CA configuration and replaced when the URL, API key or bearer token changes.
+- Request and response bodies, CSRs and certificate text are no longer written to the Trace log. The log now has a short description of each request and response; error bodies from CSC are cut to 512 characters with credentials masked.
+- Requests are sent as UTF-8. Characters outside ASCII in a request (for example in an organization or contact name) no longer arrive at CSC as "?".
+- An enrollment with a product ID the plugin does not offer is refused with "Unknown product ..." instead of being sent to CSC as an invalid certificate type.
+- A revocation that CSC refuses without giving a reason is now reported as an error. It was returned as a status number instead of an error.
+- A record lookup no longer calls CSC when the CA is disabled.
+
 v1.2.0
 - Added support for CSC TrustedSecure EV, Multiple Names; CSC TrustedSecure OV Wildcard, Multiple Names; and CSC TrustedSecure DV Wildcard, Multiple Names certificate products
 - Renamed all certificate template product IDs to match CSC's current certificate type names (e.g. "CSC TrustedSecure Premium Certificate" is now "CSC TrustedSecure OV", "CSC TrustedSecure Domain Validated SSL" is now "CSC TrustedSecure DV"). Existing Certificate Templates in Command using the old names continue to work; new Templates should use the new names.

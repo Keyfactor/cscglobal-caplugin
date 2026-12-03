@@ -20,9 +20,9 @@ namespace CscGlobalCAPluginTests;
 ///     The plugin as the Gateway calls it, through <see cref="IAnyCAPlugin" />, since the class derives from the
 ///     toolkit's base class (stage M5). Every operation runs in the base class and its hooks: connection
 ///     validation, ping, get single record, revoke, synchronize, enrollment (new, renewal, reissue and the decision
-///     between the last two), product validation, the product ids and the template parameters. Two methods of the
-///     plugin still hide the base class's, Initialize and GetCAConnectorAnnotations, and the Gateway must reach
-///     those and not the base class's, which the other tests cannot show: they call the plugin class directly.
+///     between the last two), product validation, the product ids and the template parameters. One method of the
+///     plugin still hides the base class's, Initialize, and the Gateway must reach
+///     that one and not the base class's, which the other tests cannot show: they call the plugin class directly.
 ///     Every expectation is what the plugin did before stage M5 (docs/migration-baseline.md, section 6), or a
 ///     change section 14 records as Decided.
 /// </summary>
@@ -1109,7 +1109,8 @@ public class GatewayInterfaceTests
     [Fact]
     public void ConnectorAnnotations_ThroughTheGateway_StillShowAnEmptyDefaultForTheTwoSecrets()
     {
-        // The base class gives a secret no default (null). The Gateway has always been given "".
+        // The Gateway has always been given "" for the two secrets. Since toolkit 0.1.0-preview.10 the base class
+        // shows it from the annotation default declared on CscGlobalConfig; the plugin no longer hides the method.
         var annotations = MakePlugin().GetCAConnectorAnnotations();
 
         Assert.Equal(CscGlobalConfig.OfferedSettings, annotations.Keys);
@@ -1202,5 +1203,162 @@ public class GatewayInterfaceTests
         client.Verify(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()),
             Times.Once);
         client.VerifyNoOtherCalls();
+    }
+
+    // ---------------------------------------------------------------------
+    // Product parameter names are read in exact case, as before the migration (toolkit 0.1.0-preview.10: the
+    // names handed to the hooks follow CaseSensitiveSettings, which this plugin has on).
+    // ---------------------------------------------------------------------
+
+    [Fact]
+    public async Task EnrollNew_ParameterNamesInAnotherCase_AreIgnored_AsBeforeTheMigration()
+    {
+        // "applicant first name" and "term" are unknown names, so both fields are sent empty. "priorcertsn" is not
+        // the prior serial number, so a new enrollment is not refused for it. "cost center" is not the custom
+        // field "Cost Center", so no custom field is sent.
+        var client = ClientWithCustomFields(new GetCustomField { Label = "Cost Center", Mandatory = false });
+        RegistrationRequest? sent = null;
+        client.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<RegistrationRequest, CancellationToken>((request, _) => sent = request)
+            .ReturnsAsync(new RegistrationResponse
+            {
+                Result = new Result { CommonName = "new.example.com", Status = new Status { Uuid = "uuid-new" } }
+            });
+
+        var result = await MakePlugin(client).Enroll(Csr, TestCsr.Subject, new Dictionary<string, string[]>(),
+            new EnrollmentProductInfo
+            {
+                ProductID = "CSC TrustedSecure OV",
+                ProductParameters = new Dictionary<string, string>
+                {
+                    ["applicant first name"] = "Bob",
+                    ["APPLICANT LAST NAME"] = "Doe",
+                    ["term"] = "12",
+                    ["priorcertsn"] = "ABC123",
+                    ["cost center"] = "42"
+                }
+            },
+            RequestFormat.PKCS10, EnrollmentType.New);
+
+        Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result.Status);
+        Assert.Equal("uuid-new", result.CARequestID);
+        Assert.NotNull(sent);
+        Assert.Equal("", sent!.ApplicantFirstName);
+        Assert.Equal("", sent.ApplicantLastName);
+        Assert.Equal("", sent.Term);
+        Assert.Empty(sent.CustomFields);
+        client.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+        client.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task RenewOrReissue_PriorSerialUnderANameInAnotherCase_IsNotRead_AsBeforeTheMigration()
+    {
+        // "priorcertsn" is not "PriorCertSN": the request is refused for the missing serial number, and the
+        // Gateway is not asked for a request id.
+        var client = ClientWithCustomFields();
+        var gateway = GatewayHolding(StoredId);
+
+        var result = await MakePlugin(client, gateway: gateway).Enroll(Csr, "CN=a.example.com",
+            new Dictionary<string, string[]>(),
+            new EnrollmentProductInfo
+            {
+                ProductID = "CSC TrustedSecure OV",
+                ProductParameters = new Dictionary<string, string>
+                {
+                    ["priorcertsn"] = "ABC123",
+                    ["Applicant Last Name"] = "Doe"
+                }
+            },
+            RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+
+        Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
+        Assert.Null(result.CARequestID);
+        AssertMessage("Flow: Enroll  [FAILED]  Total: ",
+            "\n\nCannot renew or reissue: no prior certificate serial number was supplied.", result.StatusMessage);
+        client.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyNoOtherCalls();
+        gateway.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task RenewOrReissue_ApplicantLastNameInAnotherCase_DoesNotOpenTheGate_AsBeforeTheMigration()
+    {
+        // Ordered 30 days ago: a reissue is decided. "applicant last name" is not "Applicant Last Name", so the
+        // reissue is refused as it is for a request without that parameter, and nothing is ordered.
+        var client = ClientWithCustomFields();
+        client.Setup(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CertificateResponse { OrderDate = DateTime.UtcNow.AddDays(-30).ToString("o") });
+
+        var result = await MakePlugin(client, gateway: GatewayHolding(StoredId)).Enroll(Csr, "CN=a.example.com",
+            new Dictionary<string, string[]>(),
+            new EnrollmentProductInfo
+            {
+                ProductID = "CSC TrustedSecure OV",
+                ProductParameters = new Dictionary<string, string>
+                {
+                    ["PriorCertSN"] = "ABC123",
+                    ["applicant last name"] = "Doe"
+                }
+            },
+            RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+
+        Assert.Equal((int)EndEntityStatus.FAILED, result.Status);
+        Assert.Null(result.CARequestID);
+        Assert.Contains("Applicant Last Name", result.StatusMessage);
+        client.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SubmitGetCertificateAsync(StoredId, It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task EnrollNew_TwoParameterNamesThatDifferOnlyInCase_DoNotFailTheRequest_AndTheExactNameIsRead()
+    {
+        var client = ClientWithCustomFields();
+        RegistrationRequest? sent = null;
+        client.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<RegistrationRequest, CancellationToken>((request, _) => sent = request)
+            .ReturnsAsync(new RegistrationResponse
+            {
+                Result = new Result { CommonName = "new.example.com", Status = new Status { Uuid = "uuid-new" } }
+            });
+
+        var result = await MakePlugin(client).Enroll(Csr, TestCsr.Subject, new Dictionary<string, string[]>(),
+            new EnrollmentProductInfo
+            {
+                ProductID = "CSC TrustedSecure OV",
+                ProductParameters = new Dictionary<string, string>
+                {
+                    ["term"] = "24",
+                    ["Term"] = "12",
+                    ["TERM"] = "36",
+                    ["Applicant First Name"] = "Alice",
+                    ["applicant first name"] = "Bob"
+                }
+            },
+            RequestFormat.PKCS10, EnrollmentType.New);
+
+        Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result.Status);
+        Assert.Equal("Order Successfully Created With Order Number new.example.com", result.StatusMessage);
+        Assert.NotNull(sent);
+        Assert.Equal("12", sent!.Term);
+        Assert.Equal("Alice", sent.ApplicantFirstName);
+        client.Verify(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ValidateProductInfo_TwoParameterNamesThatDifferOnlyInCase_Returns()
+    {
+        // The strict mock fails the test on any call to the CA.
+        await MakePlugin().ValidateProductInfo(
+            new EnrollmentProductInfo
+            {
+                ProductID = "CSC TrustedSecure OV",
+                ProductParameters = new Dictionary<string, string> { ["term"] = "24", ["Term"] = "12" }
+            },
+            ConnectionData());
     }
 }

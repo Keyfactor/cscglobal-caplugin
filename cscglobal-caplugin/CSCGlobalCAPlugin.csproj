@@ -31,4 +31,30 @@
 		</None>
 	</ItemGroup>
 
+	<!--
+		After a build, generate or check the files that must agree with the code (the toolkit's caplugin-manifest tool):
+			dotnet build -p:AnycaManifest=generate    writes manifest.json, docsource/reference/configuration.md and the
+			                                          about.carest block and gateway_framework of integration-manifest.json
+			dotnet build -p:AnycaManifest=check       fails the build when any of them is stale, when integration-manifest.json breaks
+			                                          Keyfactor's published schema, or when compatibility.json disagrees with this project
+		tools/generate-manifests.sh and .ps1 run these. The plugin class and its settings classes are found in the built assembly.
+		It runs for the net8.0 build only: the tool is a net8.0 program and the files are the same for every target framework.
+		Differences from the toolkit's template, each because this repository was not made from it:
+			name             the Gateway has always listed the plugin as CSCGlobalCAPlugin; the tool's default would be CSCGlobal
+			schema           the published schema, which knows the integration type anyca-plugin; the tool's own copy does not
+			docsource        a folder of its own: docsource/configuration.md is hand-written input of Keyfactor's doctool,
+			                 and the tool would replace the whole file
+			no readme        README.md is written by Keyfactor's doctool from docsource/ and integration-manifest.json
+	-->
+	<PropertyGroup>
+		<RepoRoot>$(MSBuildThisFileDirectory)..\</RepoRoot>
+	</PropertyGroup>
+	<Target Name="AnycaManifest" AfterTargets="Build" Condition="'$(TargetFramework)' == 'net8.0' And ('$(AnycaManifest)' == 'generate' Or '$(AnycaManifest)' == 'check')">
+		<PropertyGroup>
+			<_AnycaCheck Condition="'$(AnycaManifest)' == 'check'">--check</_AnycaCheck>
+		</PropertyGroup>
+		<Exec WorkingDirectory="$(RepoRoot)"
+		      Command="dotnet tool run caplugin-manifest -- --assembly &quot;$(TargetPath)&quot; --name CSCGlobalCAPlugin --out &quot;$(MSBuildProjectDirectory)&quot; --docsource &quot;$(RepoRoot)docsource/reference&quot; --integration-manifest &quot;$(RepoRoot)integration-manifest.json&quot; --schema &quot;$(RepoRoot)tools/integration-manifest-schema.json&quot; --compatibility &quot;$(RepoRoot)compatibility.json&quot; --project &quot;$(MSBuildProjectFullPath)&quot; $(_AnycaCheck)" />
+	</Target>
+
 </Project>

@@ -34,9 +34,9 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 /// </summary>
 /// <remarks>
 ///     The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
-///     Two are still hidden by a method of the plugin, each for something the base class has no place for:
-///     <see cref="Initialize" /> and <see cref="GetCAConnectorAnnotations" />. Naming the interface again here
-///     makes the Gateway call those two in place of the base class's.
+///     One is still hidden by a method of the plugin, for something the base class has no place for:
+///     <see cref="Initialize" />. Naming the interface again here makes the Gateway call it in place of the base
+///     class's. The connection setting annotations are the base class's, built from <see cref="CscGlobalConfig" />.
 /// </remarks>
 public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
 {
@@ -904,24 +904,6 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
     {
         Logger.LogInformation($"Validated product ID '{productId}' configured for AnyGateway");
         return Task.CompletedTask;
-    }
-
-    /// <summary>
-    ///     The connection settings as the Gateway shows them. The base class builds them from
-    ///     <see cref="CscGlobalConfig" />; one value is put back here.
-    /// </summary>
-    /// <remarks>
-    ///     The toolkit gives a secret no default (null), whatever its declaration says, and has no switch for it.
-    ///     The Gateway has always been given an empty text for <c>ApiKey</c> and <c>BearerToken</c>, so the base
-    ///     class's method is hidden for that one value. Every other name, type, default, description and the order
-    ///     are the base class's.
-    /// </remarks>
-    public new Dictionary<string, PropertyConfigInfo> GetCAConnectorAnnotations()
-    {
-        var annotations = base.GetCAConnectorAnnotations();
-        foreach (var annotation in annotations.Values)
-            annotation.DefaultValue ??= string.Empty;
-        return annotations;
     }
 
     /// <summary>
