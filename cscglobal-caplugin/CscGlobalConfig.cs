@@ -54,8 +54,9 @@ public sealed class CscGlobalConfig : PluginConfigBase
         "the plugin adds the /dbs/api/v2/... paths itself. CSC supplies the address together with the API key.")]
     public string CscGlobalUrl { get; set; } = string.Empty;
 
-    // Sources is Literal because the client sends the value exactly as stored. Accepting env: or file: references
-    // would only be true once the client reads its credentials from this class.
+    // Sources is Literal because the value has always been sent exactly as stored. The client reads its credentials
+    // from this class since stage M3, so env: or file: references could now be accepted; that is a change of
+    // behaviour nobody has decided.
     [Setting(Secret = true, Sources = SecretSources.Literal, Description =
         "API key issued by CSC Global for the account, sent as the 'apikey' header on every request. " +
         "Replace it here when CSC issues a new key.")]

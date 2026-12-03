@@ -191,7 +191,7 @@ public class CSCGlobalCAPluginTests
         var uuid = Guid.NewGuid().ToString();
         var (cert, pem) = MakeSelfSignedCert();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid)).ReturnsAsync(new CertificateResponse
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new CertificateResponse
         {
             Certificate = Convert.ToBase64String(Encoding.ASCII.GetBytes(pem)),
             Status = "ACTIVE"
@@ -210,10 +210,127 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid)).ThrowsAsync(new InvalidOperationException("boom"));
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("boom"));
 
         var plugin = MakePlugin(mockClient);
         await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord(uuid));
+    }
+
+    [Fact]
+    public async Task GetSingleRecord_ClientThrows_MessageNamesTheFailureItself()
+    {
+        // The call is awaited since stage M3. While it was blocked on, the text read
+        // "... One or more errors occurred. (boom)".
+        var uuid = Guid.NewGuid().ToString();
+        var mockClient = new Mock<ICscGlobalClient>();
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("boom"));
+
+        var plugin = MakePlugin(mockClient);
+        var error = await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord(uuid));
+
+        Assert.Equal("Error Occurred getting single cert boom", error.Message);
+        Assert.Null(error.InnerException); // defect D4, not fixed
+    }
+
+    [Fact]
+    public async Task GetSingleRecord_NoUrlConfigured_FailsWhenTheCaIsFirstNeeded()
+    {
+        // The real client, built from settings without a URL. Initialize does not fail; the operation does.
+        var plugin = MakePlugin(connectionData: new Dictionary<string, object>());
+
+        var error = await Assert.ThrowsAsync<Exception>(() => plugin.GetSingleRecord(Guid.NewGuid().ToString()));
+
+        Assert.StartsWith("Error Occurred getting single cert Invalid URI", error.Message);
+    }
+
+    // ---------------------------------------------------------------------
+    // One client per configuration (stage M3)
+    // ---------------------------------------------------------------------
+
+    private static (CSCGlobalCAPlugin Plugin, List<Mock<ICscGlobalClient>> Made, List<CscGlobalConfig> Configs) PluginThatCountsClients()
+    {
+        var made = new List<Mock<ICscGlobalClient>>();
+        var configs = new List<CscGlobalConfig>();
+        var plugin = MakePlugin();
+        plugin.ClientFactory = config =>
+        {
+            var client = new Mock<ICscGlobalClient>();
+            client.As<IDisposable>();
+            client.Setup(c => c.SubmitGetCertificateAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new CertificateResponse { Status = "ACTIVE" });
+            client.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new CertificateListResponse { Results = new List<CertificateResponse>() });
+            made.Add(client);
+            configs.Add(config);
+            return client.Object;
+        };
+        return (plugin, made, configs);
+    }
+
+    [Fact]
+    public async Task Client_IsMadeOnceFromTheBoundSettings_AndReusedAcrossOperations()
+    {
+        var (plugin, made, configs) = PluginThatCountsClients();
+
+        await plugin.GetSingleRecord(Guid.NewGuid().ToString());
+        await plugin.GetSingleRecord(Guid.NewGuid().ToString());
+        await plugin.Synchronize(new BlockingCollection<AnyCAPluginCertificate>(), null, true, CancellationToken.None);
+
+        var client = Assert.Single(made);
+        client.Verify(c => c.SubmitGetCertificateAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        client.Verify(c => c.SubmitCertificateListRequestAsync(null, It.IsAny<CancellationToken>()), Times.Once);
+        var config = Assert.Single(configs);
+        Assert.Equal("https://api.csc.test", config.CscGlobalUrl);
+        Assert.Equal("test-api-key", config.ApiKey);
+        Assert.Equal("test-bearer-token", config.BearerToken);
+    }
+
+    [Fact]
+    public async Task Client_IsKept_WhenInitializeRunsAgainWithTheSameConnectionSettings()
+    {
+        var (plugin, made, _) = PluginThatCountsClients();
+        await plugin.GetSingleRecord(Guid.NewGuid().ToString());
+
+        var again = ValidConnectionData();
+        again[Constants.SyncFilterDays] = "9";
+        plugin.Initialize(new FakeConfigProvider { CAConnectionData = again }, Mock.Of<ICertificateDataReader>());
+        await plugin.GetSingleRecord(Guid.NewGuid().ToString());
+
+        var client = Assert.Single(made);
+        client.As<IDisposable>().Verify(d => d.Dispose(), Times.Never);
+    }
+
+    [Fact]
+    public async Task Client_IsReplacedAndTheOldOneDisposed_WhenTheConnectionSettingsChange()
+    {
+        var (plugin, made, configs) = PluginThatCountsClients();
+        await plugin.GetSingleRecord(Guid.NewGuid().ToString());
+
+        var changed = ValidConnectionData();
+        changed[Constants.CscGlobalApiKey] = "rotated-api-key";
+        plugin.Initialize(new FakeConfigProvider { CAConnectionData = changed }, Mock.Of<ICertificateDataReader>());
+        await plugin.GetSingleRecord(Guid.NewGuid().ToString());
+
+        Assert.Equal(2, made.Count);
+        made[0].As<IDisposable>().Verify(d => d.Dispose(), Times.Once);
+        made[1].As<IDisposable>().Verify(d => d.Dispose(), Times.Never);
+        Assert.Equal("rotated-api-key", configs[1].ApiKey);
+    }
+
+    [Fact]
+    public async Task Synchronize_PassesTheGatewaysCancellationTokenToTheClient()
+    {
+        var seen = CancellationToken.None;
+        var mockClient = new Mock<ICscGlobalClient>();
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback<string?, CancellationToken>((_, token) => seen = token)
+            .ReturnsAsync(new CertificateListResponse { Results = new List<CertificateResponse>() });
+        var plugin = MakePlugin(mockClient);
+        using var cts = new CancellationTokenSource();
+
+        await plugin.Synchronize(new BlockingCollection<AnyCAPluginCertificate>(), null, true, cts.Token);
+
+        Assert.Equal(cts.Token, seen);
     }
 
     // ---------------------------------------------------------------------
@@ -227,7 +344,7 @@ public class CSCGlobalCAPluginTests
         var apiCert = ToApiBase64(pem);
 
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(null)).ReturnsAsync(new CertificateListResponse
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(null, It.IsAny<CancellationToken>())).ReturnsAsync(new CertificateListResponse
         {
             Results = new List<CertificateResponse>
             {
@@ -253,8 +370,8 @@ public class CSCGlobalCAPluginTests
     {
         var mockClient = new Mock<ICscGlobalClient>();
         string? capturedFilter = null;
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()))
-            .Callback<string?>(f => capturedFilter = f)
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback<string?, CancellationToken>((f, _) => capturedFilter = f)
             .ReturnsAsync(new CertificateListResponse { Results = new List<CertificateResponse>() });
 
         var data = ValidConnectionData();
@@ -273,8 +390,8 @@ public class CSCGlobalCAPluginTests
     {
         var mockClient = new Mock<ICscGlobalClient>();
         string? capturedFilter = null;
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()))
-            .Callback<string?>(f => capturedFilter = f)
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback<string?, CancellationToken>((f, _) => capturedFilter = f)
             .ReturnsAsync(new CertificateListResponse { Results = new List<CertificateResponse>() });
 
         var plugin = MakePlugin(mockClient);
@@ -289,7 +406,7 @@ public class CSCGlobalCAPluginTests
     public async Task Synchronize_NullResultsCollection_CompletesWithoutQueueing()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()))
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new CertificateListResponse { Results = null });
 
         var plugin = MakePlugin(mockClient);
@@ -305,7 +422,7 @@ public class CSCGlobalCAPluginTests
     public async Task Synchronize_EmptyCertificateContent_SkipsRecord()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()))
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new CertificateListResponse
             {
                 Results = new List<CertificateResponse>
@@ -326,7 +443,7 @@ public class CSCGlobalCAPluginTests
     public async Task Synchronize_UnparsableCertificateContent_SkipsRecord()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()))
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new CertificateListResponse
             {
                 Results = new List<CertificateResponse>
@@ -353,7 +470,7 @@ public class CSCGlobalCAPluginTests
     {
         var (_, pem) = MakeSelfSignedCert();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()))
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new CertificateListResponse
             {
                 Results = new List<CertificateResponse>
@@ -376,7 +493,7 @@ public class CSCGlobalCAPluginTests
     {
         var (_, pem) = MakeSelfSignedCert();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()))
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new CertificateListResponse
             {
                 Results = new List<CertificateResponse>
@@ -400,7 +517,7 @@ public class CSCGlobalCAPluginTests
     public async Task Synchronize_ClientThrows_CompletesBufferAndRethrows()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()))
+        mockClient.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("network down"));
 
         var plugin = MakePlugin(mockClient);
@@ -425,7 +542,7 @@ public class CSCGlobalCAPluginTests
 
         Assert.True(buffer.IsAddingCompleted);
         Assert.Empty(buffer);
-        mockClient.Verify(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>()), Times.Never);
+        mockClient.Verify(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     // ---------------------------------------------------------------------
@@ -444,7 +561,7 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid)).ReturnsAsync(new RevokeResponse());
+        mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new RevokeResponse());
 
         var plugin = MakePlugin(mockClient);
         var status = await plugin.Revoke(uuid, "AB12", 0);
@@ -457,7 +574,7 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid)).ReturnsAsync(new RevokeResponse
+        mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new RevokeResponse
         {
             RegistrationError = new RegistrationError { Description = "already revoked" }
         });
@@ -471,7 +588,7 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid)).ReturnsAsync((RevokeResponse)null!);
+        mockClient.Setup(c => c.SubmitRevokeCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync((RevokeResponse)null!);
 
         var plugin = MakePlugin(mockClient);
         var status = await plugin.Revoke(uuid, "AB12", 0);
@@ -488,7 +605,7 @@ public class CSCGlobalCAPluginTests
         var plugin = MakePlugin(mockClient, connectionData: data);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.Revoke(Guid.NewGuid().ToString(), "AB12", 0));
-        mockClient.Verify(c => c.SubmitRevokeCertificateAsync(It.IsAny<string>()), Times.Never);
+        mockClient.Verify(c => c.SubmitRevokeCertificateAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     // ---------------------------------------------------------------------
@@ -516,15 +633,15 @@ public class CSCGlobalCAPluginTests
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
         Assert.Contains("Disabled", result.StatusMessage);
-        mockClient.Verify(c => c.SubmitGetCustomFields(), Times.Never);
+        mockClient.Verify(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
     public async Task Enroll_New_Success_ReturnsExternalValidation()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>())).ReturnsAsync(new RegistrationResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RegistrationResponse
         {
             Result = new Result { CommonName = "order-1", Status = new Status { Uuid = "uuid-1" } }
         });
@@ -540,8 +657,8 @@ public class CSCGlobalCAPluginTests
     public async Task Enroll_New_CscReturnsError_ReturnsFailedStatus()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>())).ReturnsAsync(new RegistrationResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RegistrationResponse
         {
             RegistrationError = new RegistrationError { Description = "duplicate order" }
         });
@@ -559,7 +676,7 @@ public class CSCGlobalCAPluginTests
     public async Task Enroll_NewWithPriorCertSn_ReturnsFailureWithoutCallingClient()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
 
         var plugin = MakePlugin(mockClient);
         var productInfo = ProductInfo(parameters: new Dictionary<string, string> { ["PriorCertSN"] = "ABC123" });
@@ -567,14 +684,14 @@ public class CSCGlobalCAPluginTests
         var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), productInfo, RequestFormat.PKCS10, EnrollmentType.New);
 
         Assert.Equal((int)EndEntityStatus.FAILED, result!.Status);
-        mockClient.Verify(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>()), Times.Never);
+        mockClient.Verify(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
     public async Task Enroll_RenewOrReissue_MissingPriorCertSn_ReturnsFailure()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
 
         var plugin = MakePlugin(mockClient);
         var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
@@ -588,7 +705,7 @@ public class CSCGlobalCAPluginTests
     public async Task Enroll_RenewOrReissue_NoRequestIdFoundForSerial_ReturnsFailure()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
         var certDataReader = new Mock<ICertificateDataReader>();
         certDataReader.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync(string.Empty);
 
@@ -608,13 +725,13 @@ public class CSCGlobalCAPluginTests
         var orderUuid = Guid.NewGuid().ToString();
         var (_, pem) = MakeSelfSignedCert();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(orderUuid)).ReturnsAsync(new CertificateResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(orderUuid, It.IsAny<CancellationToken>())).ReturnsAsync(new CertificateResponse
         {
             Certificate = Convert.ToBase64String(Encoding.ASCII.GetBytes(pem)),
             Status = "ACTIVE"
         });
-        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>())).ReturnsAsync(new ReissueResponse
+        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new ReissueResponse
         {
             Result = new Result { CommonName = "reissued.example.com" }
         });
@@ -634,7 +751,7 @@ public class CSCGlobalCAPluginTests
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
-        mockClient.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>()), Times.Once);
+        mockClient.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -658,8 +775,8 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>())).ReturnsAsync(new RenewalResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RenewalResponse
         {
             Result = new Result { CommonName = "renewed.example.com" }
         });
@@ -686,7 +803,7 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
 
         var certDataReader = new Mock<ICertificateDataReader>();
         certDataReader.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync(uuid);
@@ -707,8 +824,8 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>())).ReturnsAsync(new ReissueResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new ReissueResponse
         {
             Result = new Result { CommonName = "reissued.example.com", Status = new Status { Uuid = uuid } }
         });
@@ -747,13 +864,13 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
         // Order was placed 350 days ago -> expires in 15 days, inside the default 30-day window.
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid)).ReturnsAsync(new CertificateResponse
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new CertificateResponse
         {
             OrderDate = DateTime.UtcNow.AddDays(-350).ToString("o")
         });
-        mockClient.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>())).ReturnsAsync(new RenewalResponse
+        mockClient.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RenewalResponse
         {
             Result = new Result { CommonName = "renewed.example.com" }
         });
@@ -775,8 +892,8 @@ public class CSCGlobalCAPluginTests
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
-        mockClient.Verify(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>()), Times.Once);
-        mockClient.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>()), Times.Never);
+        mockClient.Verify(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+        mockClient.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -784,13 +901,13 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
         // Order was placed 30 days ago -> expires in ~335 days, nowhere near the 30-day window.
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid)).ReturnsAsync(new CertificateResponse
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new CertificateResponse
         {
             OrderDate = DateTime.UtcNow.AddDays(-30).ToString("o")
         });
-        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>())).ReturnsAsync(new ReissueResponse
+        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new ReissueResponse
         {
             Result = new Result { CommonName = "reissued.example.com" }
         });
@@ -812,8 +929,8 @@ public class CSCGlobalCAPluginTests
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
-        mockClient.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>()), Times.Once);
-        mockClient.Verify(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>()), Times.Never);
+        mockClient.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+        mockClient.Verify(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -821,9 +938,9 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid)).ThrowsAsync(new InvalidOperationException("network error"));
-        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>())).ReturnsAsync(new ReissueResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("network error"));
+        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new ReissueResponse
         {
             Result = new Result { CommonName = "reissued.example.com" }
         });
@@ -843,7 +960,7 @@ public class CSCGlobalCAPluginTests
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
-        mockClient.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>()), Times.Once);
+        mockClient.Verify(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -851,9 +968,9 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid)).ReturnsAsync(new CertificateResponse { OrderDate = null });
-        mockClient.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>())).ReturnsAsync(new RenewalResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new CertificateResponse { OrderDate = null });
+        mockClient.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RenewalResponse
         {
             Result = new Result { CommonName = "renewed.example.com" }
         });
@@ -873,7 +990,7 @@ public class CSCGlobalCAPluginTests
             RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
 
         Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result!.Status);
-        mockClient.Verify(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>()), Times.Once);
+        mockClient.Verify(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -881,12 +998,12 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid)).ReturnsAsync(new CertificateResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>())).ReturnsAsync(new CertificateResponse
         {
             OrderDate = DateTime.UtcNow.AddDays(-350).ToString("o")
         });
-        mockClient.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>())).ReturnsAsync(new RenewalResponse
+        mockClient.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RenewalResponse
         {
             Result = new Result { CommonName = "renewed.example.com" }
         });
@@ -919,8 +1036,8 @@ public class CSCGlobalCAPluginTests
         // EnrollmentContext is - so the flow summary must ride alongside whatever DCV
         // instructions came back, not replace them.
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>())).ReturnsAsync(new RegistrationResponse
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitRegistrationAsync(It.IsAny<RegistrationRequest>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RegistrationResponse
         {
             Result = new Result
             {
@@ -949,9 +1066,9 @@ public class CSCGlobalCAPluginTests
         var uuid = Guid.NewGuid().ToString();
         ReissueRequest capturedRequest = null!;
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
-        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>()))
-            .Callback<ReissueRequest>(r => capturedRequest = r)
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitReissueAsync(It.IsAny<ReissueRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<ReissueRequest, CancellationToken>((r, _) => capturedRequest = r)
             .ReturnsAsync(new ReissueResponse
             {
                 Result = new Result { CommonName = "reissued.example.com", Status = new Status { Uuid = uuid } }
@@ -980,7 +1097,7 @@ public class CSCGlobalCAPluginTests
     {
         var uuid = Guid.NewGuid().ToString();
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
 
         var certDataReader = new Mock<ICertificateDataReader>();
         certDataReader.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync(uuid);
@@ -1000,7 +1117,7 @@ public class CSCGlobalCAPluginTests
     public async Task Enroll_Reissue_RequestIdTooShort_ReturnsFailure()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
 
         var certDataReader = new Mock<ICertificateDataReader>();
         certDataReader.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync("short-id");
@@ -1024,7 +1141,7 @@ public class CSCGlobalCAPluginTests
     public async Task Enroll_UnhandledEnrollmentType_ReturnsNull()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ReturnsAsync(new List<GetCustomField>());
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
 
         var plugin = MakePlugin(mockClient);
         var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(),
@@ -1037,7 +1154,7 @@ public class CSCGlobalCAPluginTests
     public async Task Enroll_ClientThrows_ReturnsFailureWithFlowSummaryAndErrorDetail()
     {
         var mockClient = new Mock<ICscGlobalClient>();
-        mockClient.Setup(c => c.SubmitGetCustomFields()).ThrowsAsync(new InvalidOperationException("boom"));
+        mockClient.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("boom"));
 
         var plugin = MakePlugin(mockClient);
         var result = await plugin.Enroll("csr", "CN=test", new Dictionary<string, string[]>(), ProductInfo(), RequestFormat.PKCS10, EnrollmentType.New);

@@ -11,6 +11,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using Keyfactor.AnyGateway.Extensions;
+using Keyfactor.CAPlugin.Toolkit.Http;
 using Keyfactor.CAPlugin.Toolkit.Logging;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models;
@@ -18,7 +19,6 @@ using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
 using Keyfactor.Logging;
 using Keyfactor.PKI.Enums.EJBCA;
 using Microsoft.Extensions.Logging;
-using Newtonsoft.Json;
 
 namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
@@ -26,7 +26,11 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
 {
     private readonly RequestManager _requestManager;
     private readonly ILogger Logger;
+    private readonly object _clientLock = new();
     private ICertificateDataReader _certificateDataReader;
+    private Func<CscGlobalConfig, ICscGlobalClient> _clientFactory = config => new CscGlobalClient(config);
+    private ICscGlobalClient? _client;
+    private CscGlobalConfig _connection = new();
 
     public CSCGlobalCAPlugin()
     {
@@ -34,12 +38,41 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         _requestManager = new RequestManager();
     }
 
-    internal Func<IAnyCAPluginConfigProvider, ICscGlobalClient> ClientFactory { get; set; }
-        = config => new CscGlobalClient(config);
+    /// <summary>Makes the client for a configuration. Tests replace it; setting it drops the client in use.</summary>
+    internal Func<CscGlobalConfig, ICscGlobalClient> ClientFactory
+    {
+        get => _clientFactory;
+        set
+        {
+            lock (_clientLock)
+            {
+                _clientFactory = value;
+                ReleaseClient();
+            }
+        }
+    }
 
-    private IAnyCAPluginConfigProvider Config { get; set; }
+    /// <summary>
+    ///     The one client for the current connection settings, made on first use and then reused. A URL the client
+    ///     cannot use therefore fails the operation that first needs the CA, as it always has, and not Initialize.
+    /// </summary>
+    private ICscGlobalClient CscGlobalClient
+    {
+        get
+        {
+            lock (_clientLock)
+            {
+                return _client ??= _clientFactory(_connection);
+            }
+        }
+    }
 
-    private ICscGlobalClient CscGlobalClient => ClientFactory(Config);
+    // Call with _clientLock held.
+    private void ReleaseClient()
+    {
+        (_client as IDisposable)?.Dispose();
+        _client = null;
+    }
 
     public int SyncFilterDays { get; set; }
 
@@ -63,9 +96,18 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         Logger.MethodEntry(LogLevel.Debug);
         if (configProvider == null) throw new ArgumentNullException(nameof(configProvider));
         _certificateDataReader = certificateDataReader ?? throw new ArgumentNullException(nameof(certificateDataReader));
-        Config = configProvider;
 
         var bound = CscGlobalConfig.Bind(configProvider.CAConnectionData, Logger);
+
+        lock (_clientLock)
+        {
+            // A client is kept for as long as the settings it was built from are unchanged.
+            var unchanged = bound.Config.CscGlobalUrl == _connection.CscGlobalUrl &&
+                            bound.Config.ApiKey == _connection.ApiKey &&
+                            bound.Config.BearerToken == _connection.BearerToken;
+            _connection = bound.Config;
+            if (!unchanged) ReleaseClient();
+        }
 
         Enabled = bound.Config.Enabled;
         Logger.LogInformation("CA is {State}.", Enabled ? "Enabled" : "Disabled");
@@ -95,22 +137,23 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
 
             var keyfactorCaId = caRequestID.Substring(0, 36); //todo fix to use pipe delimiter
             Logger.LogTrace($"Keyfactor Ca Id: {keyfactorCaId}");
+            // The Gateway gives this operation no cancellation token.
             var certificateResponse =
-                Task.Run(async () => await CscGlobalClient.SubmitGetCertificateAsync(keyfactorCaId))
-                    .Result;
+                await CscGlobalClient.SubmitGetCertificateAsync(keyfactorCaId, CancellationToken.None);
 
-            Logger.LogTrace($"Single Cert JSON: {JsonConvert.SerializeObject(certificateResponse)}");
+            Logger.LogTrace("Single Cert: {Summary}", JsonApiClient.Excerpt(
+                $"uuid={certificateResponse?.Uuid}, status={certificateResponse?.Status}, certificate field of {certificateResponse?.Certificate?.Length ?? 0} character(s)"));
 
             var fileContent =
                 Encoding.ASCII.GetString(
                     Convert.FromBase64String(certificateResponse?.Certificate ?? string.Empty));
 
-            Logger.LogTrace($"File Content {fileContent}");
+            Logger.LogTrace($"File Content: {fileContent.Length} character(s)");
             var certData = fileContent?.Replace("\r\n", string.Empty);
             var certString = string.Empty;
             if (!string.IsNullOrEmpty(certData))
                 certString = GetEndEntityCertificate(certData);
-            Logger.LogTrace($"Cert String Content {certString}");
+            Logger.LogTrace($"Cert String Content: {certString.Length} character(s)");
 
             Logger.MethodExit(LogLevel.Debug);
 
@@ -188,7 +231,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
         CancellationToken cancelToken, string? dateFilter, Flow flow)
     {
         var certs = await flow.StepAsync("SubmitCertificateListRequest",
-            () => CscGlobalClient.SubmitCertificateListRequestAsync(dateFilter));
+            () => CscGlobalClient.SubmitCertificateListRequestAsync(dateFilter, cancelToken));
 
         Logger.LogInformation($"Retrieved {certs?.Results?.Count ?? 0} certificate(s) from CSC Global for sync");
 
@@ -219,7 +262,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
 
                 if (fileContent.Length > 0)
                 {
-                    Logger.LogTrace($"File Content {fileContent}");
+                    Logger.LogTrace($"File Content: {fileContent.Length} character(s)");
                     var certData = fileContent.Replace("\r\n", string.Empty);
                     var certString = GetEndEntityCertificate(certData);
                     if (certString.Length > 0)
@@ -278,9 +321,9 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
             var uuid = caRequestID.Substring(0, 36); //todo fix to use pipe delimiter
 
             var revokeResponse = await flow.StepAsync("SubmitRevokeCertificate",
-                () => CscGlobalClient.SubmitRevokeCertificateAsync(uuid));
+                () => CscGlobalClient.SubmitRevokeCertificateAsync(uuid, CancellationToken.None));
 
-            Logger.LogTrace($"Revoke Response JSON: {JsonConvert.SerializeObject(revokeResponse)}");
+            Logger.LogTrace("Revoke Response: {Summary}", DescribeResponse(revokeResponse));
 
             var revokeResult = _requestManager.GetRevokeResult(revokeResponse);
 
@@ -346,7 +389,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
             }
 
             string uUId;
-            var customFields = await flow.StepAsync("SubmitGetCustomFields", () => CscGlobalClient.SubmitGetCustomFields());
+            var customFields = await flow.StepAsync("SubmitGetCustomFields", () => CscGlobalClient.SubmitGetCustomFields(CancellationToken.None));
 
             switch (enrollmentType)
             {
@@ -357,10 +400,10 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     if (!productParameters.ContainsKey("PriorCertSN"))
                     {
                         enrollmentRequest = _requestManager.GetRegistrationRequest(productInfo, csr, san, customFields);
-                        Logger.LogTrace($"Enrollment Request JSON: {JsonConvert.SerializeObject(enrollmentRequest)}");
                         enrollmentResponse = await flow.StepAsync("SubmitRegistration",
-                            () => CscGlobalClient.SubmitRegistrationAsync(enrollmentRequest));
-                        Logger.LogTrace($"Enrollment Response JSON: {JsonConvert.SerializeObject(enrollmentResponse)}");
+                            () => CscGlobalClient.SubmitRegistrationAsync(enrollmentRequest, CancellationToken.None));
+                        Logger.LogTrace("Enrollment Response: {Summary}",
+                            DescribeResponse(enrollmentResponse));
                     }
                     else
                     {
@@ -416,7 +459,7 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                     try
                     {
                         var liveCert = await flow.StepAsync("FetchLiveCertForDecision",
-                            () => CscGlobalClient.SubmitGetCertificateAsync(order_id[..36]));
+                            () => CscGlobalClient.SubmitGetCertificateAsync(order_id[..36], CancellationToken.None));
 
                         if (liveCert != null && DateTime.TryParse(liveCert.OrderDate, out var orderDate))
                         {
@@ -459,10 +502,10 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                                 productParameters.GetValueOrDefault("PriorCertSN", ""));
                             Logger.LogTrace($"Renew uUId: {uUId}");
                             renewRequest = _requestManager.GetRenewalRequest(productInfo, uUId, csr, san, customFields);
-                            Logger.LogTrace($"Renewal Request JSON: {JsonConvert.SerializeObject(renewRequest)}");
                             var renewResponse = await flow.StepAsync("SubmitRenewal",
-                                () => CscGlobalClient.SubmitRenewalAsync(renewRequest));
-                            Logger.LogTrace($"Renewal Response JSON: {JsonConvert.SerializeObject(renewResponse)}");
+                                () => CscGlobalClient.SubmitRenewalAsync(renewRequest, CancellationToken.None));
+                            Logger.LogTrace("Renewal Response: {Summary}",
+                                DescribeResponse(renewResponse));
                             flow.EndBranch();
                             var renewResult = _requestManager.GetRenewResponse(renewResponse);
                             AttachFlowSummary(renewResult, flow);
@@ -502,10 +545,10 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                         uUId = requestid.Substring(0, 36); //uUId is a GUID
                         Logger.LogTrace($"Reissue uUId: {uUId}");
                         reissueRequest = _requestManager.GetReissueRequest(productInfo, uUId, csr, san, customFields);
-                        Logger.LogTrace($"Reissue JSON: {JsonConvert.SerializeObject(reissueRequest)}");
                         var reissueResponse = await flow.StepAsync("SubmitReissue",
-                            () => CscGlobalClient.SubmitReissueAsync(reissueRequest));
-                        Logger.LogTrace($"Reissue Response JSON: {JsonConvert.SerializeObject(reissueResponse)}");
+                            () => CscGlobalClient.SubmitReissueAsync(reissueRequest, CancellationToken.None));
+                        Logger.LogTrace("Reissue Response: {Summary}",
+                            DescribeResponse(reissueResponse));
                         flow.EndBranch();
                         var reissueResult = _requestManager.GetReIssueResult(reissueResponse);
                         AttachFlowSummary(reissueResult, flow);
@@ -543,6 +586,34 @@ public class CSCGlobalCAPlugin : IAnyCAPlugin
                 StatusMessage = $"{flow.DetailedSummary()}\n\nEnrollment failed: {e.Message}"
             };
         }
+    }
+
+    // What a Trace line says about a CA response: the order's identity and the CA's error, not the whole body
+    // (which carries validation email addresses, CNAME tokens and prices), cut and redacted by the toolkit.
+    // A mocked client can hand back no response at all, hence the nullable parameters.
+    private static string DescribeResponse(IRegistrationResponse? response) =>
+        DescribeResponse(response?.Result, response?.RegistrationError);
+
+    private static string DescribeResponse(IRenewalResponse? response) =>
+        DescribeResponse(response?.Result, response?.RegistrationError);
+
+    private static string DescribeResponse(IReissueResponse? response) =>
+        DescribeResponse(response?.Result, response?.RegistrationError);
+
+    private static string DescribeResponse(IRevokeResponse? response) =>
+        JsonApiClient.Excerpt($"status={response?.RevokeSuccess?.Status ?? "(none)"}, {DescribeError(response?.RegistrationError)}");
+
+    private static string DescribeResponse(Result? result, RegistrationError? error)
+    {
+        var order = result == null
+            ? "(none)"
+            : $"commonName={result.CommonName}, uuid={result.Status?.Uuid}, code={result.Status?.Code}";
+        return JsonApiClient.Excerpt($"result: {order}, {DescribeError(error)}");
+    }
+
+    private static string DescribeError(RegistrationError? error)
+    {
+        return error == null ? "error: (none)" : $"error: code={error.Code}, description={error.Description}";
     }
 
     private void LogEnrollmentOutcome(EnrollmentResult result, string operationName)

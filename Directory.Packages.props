@@ -8,6 +8,7 @@
 
   <ItemGroup Label="Toolkit">
     <PackageVersion Include="Keyfactor.CAPlugin.Toolkit.Config" Version="$(CAPluginToolkitVersion)" />
+    <PackageVersion Include="Keyfactor.CAPlugin.Toolkit.Http" Version="$(CAPluginToolkitVersion)" />
     <PackageVersion Include="Keyfactor.CAPlugin.Toolkit.Logging" Version="$(CAPluginToolkitVersion)" />
   </ItemGroup>
 

@@ -91,6 +91,10 @@ Since stage M2 the settings are declared in `cscglobal-caplugin/CscGlobalConfig.
 differences are in section 14. `CscGlobalUrl`, `ApiKey` and `BearerToken` are bound, but the client still reads them from
 the Gateway's dictionary (C:38-42) until stage M3.
 
+Since stage M3 the client is built from the bound `CscGlobalConfig` and no longer reads the dictionary. A setting the
+Gateway did not supply reaches the client as an empty string. Section 9 describes the client as it is now; the
+differences are in section 14.
+
 Other facts:
 
 - `CAConnectionData` null: the client logs an Error and stays unconfigured (C:32-36). `Initialize` itself would throw
@@ -212,6 +216,11 @@ when it is null (P:248). No truncation.
 
 Common to all: the client is created anew, with a new `HttpClient`, **every time** the `CscGlobalClient` property is
 read (P:36-41, C:286-298). Tests replace `ClientFactory` (TP:39-40).
+
+Since stage M3: one client per configuration, made at the first operation that needs the CA and reused; `ClientFactory`
+now takes the bound `CscGlobalConfig`. Every call is awaited and takes a `CancellationToken`: the Gateway's own for
+synchronize, `CancellationToken.None` for enroll, revoke and get single record, which the Gateway gives no token. The
+blocking wait in get single record (6.10, D3) is gone. The line numbers in this section are those of stage M0.
 
 ### 6.1 Initialize (P:60-103)
 
@@ -483,6 +492,44 @@ What the client logs:
 | Debug | Method entry and exit; `CscGlobalClient configured for base URL {url}` | C:44, 60, 91, … |
 | Trace | **Full request JSON** for registration, renewal, reissue; **raw response body** for renewal (error and success); certificate id; revoke UUID; list filter; custom field count | C:64, 102, 145, 109, 129, 179, 225, 266, 216 |
 
+### 9.1 Since stage M3
+
+The tables above describe the client before stage M3. It is now built on the toolkit's `HttpClientBuilder` and
+`JsonApiClient` (Keyfactor.CAPlugin.Toolkit.Http 0.1.0-preview.5). The endpoints, paths and query strings are unchanged.
+
+| Topic | Now |
+|---|---|
+| Construction | One `CscGlobalClient` per configuration, kept by the plugin and reused. `Initialize` keeps it when `CscGlobalUrl`, `ApiKey` and `BearerToken` are unchanged and otherwise disposes it and makes a new one at the next use. Inside it are **two** `HttpClient`s from `HttpClientBuilder.Build`, one for the GET calls and one for the POST and PUT calls, because the toolkit sets retries per `HttpClient` |
+| Settings | `CscGlobalConfig.CscGlobalUrl`, `ApiKey`, `BearerToken`. Only the scheme and host of the URL are used: a path in it was never sent (`HttpClient` dropped it for a path starting with `/`), and `JsonApiClient` would have appended to it |
+| Address | `HttpClientBuilder` refuses plain http. `AllowInsecureHttp` is set, which lets it through for `localhost` and loopback addresses only, with a Warning; **there is no switch for another host** (section 14, Q19) |
+| Authentication | Two `HeaderAuthenticator`s combined in `JsonApiClient.AuthHeaders`: `Authorization: Bearer {token}` (the token parsed as `HttpClient` parsed it, so blanks around it are dropped) and `apikey: {key}`. `OnUnauthorized` is not set: a 401 is an error, as before |
+| Request body | The model serialized with `JsonConvert.SerializeObject` (default settings), as before, so null properties are sent; handed to `JsonApiClient` as a `JsonNode`; sent as UTF-8 with `Content-Type: application/json; charset=utf-8` |
+| Kept by a handler | `JsonApiClient` has no setting for four things the CA has always received, so a `DelegatingHandler` added through `HttpOptions.AuthenticationHandlers` restores them: the body text as Newtonsoft writes it (the toolkit escapes `+ & < > '` and every character outside ASCII as `\uXXXX`); the empty `text/plain; charset=utf-8` body of the revoke PUT (the toolkit sends no content); no `User-Agent` (the toolkit adds `CAPlugin-Toolkit/0.1` and cannot be told not to); `Accept` before `Authorization` and `apikey` |
+| Response body | `ApiJson.Deserialize<T>`. An empty body or the literal `null` gives null and so `InvalidOperationException`, as before; a body that is not the expected JSON throws Newtonsoft's exception, as before (the toolkit's `CaApiException` is unwrapped) |
+| Timeout | `HttpOptions.Timeout` = 100 seconds on both `HttpClient`s: the value `HttpClient` applied before by default. It covers one call **including** its retries and the waits between them. The toolkit's own default is 60 seconds |
+| Retries, GET (get certificate, custom fields, list) | The toolkit's defaults: up to 4 attempts in all, after 408, 429, 502, 503, 504, or when the CA cannot be reached. Not after 500, 501 or any other status. Waits of about 0.5, 1 and 2 seconds; a `Retry-After` header is followed up to 30 seconds. Nothing is logged when a request is repeated |
+| Retries, POST and PUT (registration, renewal, reissue, revoke) | **None** (`RetryOptions.MaxAttempts = 1`). The toolkit would repeat any method after a 429 and a PUT also after 408, 502, 503, 504 and a connection failure; its documentation does not say a request is repeated only when it provably never reached the CA |
+| Redirects | Not followed: a 3xx answer is an error. Before, `HttpClientHandler` followed it |
+| Cancellation | Every call takes a `CancellationToken`; a cancelled token throws `OperationCanceledException` |
+| 400 handling | Unchanged: registration, renewal, reissue and revoke get the 400 back (`tolerate`) and parse `{ code, description, value }` |
+| Other non-2xx | The same exception type and wording as before (`HttpRequestException`; for get certificate and custom fields the text of `EnsureSuccessStatusCode` with the standard reason phrase), with the toolkit's `CaApiException` as inner exception. The response body in the message is the toolkit's excerpt: at most 512 characters, redacted |
+| CA not reached, or no answer in time | `HttpRequestException` with the toolkit's text (`{operation} could not reach the CA: {reason}`, `{operation} timed out.`) and the `CaApiException` inside |
+
+Bytes on the wire, compared between the client at `dd5696f` and the new one against a raw TCP listener on loopback
+(a scratch program, not in the repository): the three GET requests and the revoke PUT are **identical byte for byte**;
+the three POST requests differ only in `charset=us-ascii` becoming `charset=utf-8` and, where a value has a character
+outside ASCII, in that character arriving as UTF-8 where it arrived as `?`. Field order and null fields are identical.
+
+What the client logs now:
+
+| Level | Content |
+|---|---|
+| Error | Non-2xx status with the toolkit's excerpt of the response body, the CSR that was sent replaced by `Redactor.Csr` if the CA quotes it back |
+| Warning | 400 rejections with the CA's `description`, or the body when there is none, through the same excerpt. From the toolkit, for a loopback http address: `INSECURE: talking to localhost over plain http. For local development only.` |
+| Information | Number of list results |
+| Debug | Method entry and exit; `CscGlobalClient configured for base URL {url}` |
+| Trace | `Registration request: certificateType=…, term=…, csr(sha256=…, n chars)` and the same for renewal and reissue with `uuid`; excerpt of the renewal response; certificate id; revoke UUID; list filter; custom field count |
+
 ---
 
 ## 10. Logging that could contain a secret, a CSR or a request body
@@ -541,6 +588,13 @@ Not covered:
 - The explicit `Renew` and `Reissue` enrollment types beyond "returns null".
 - Target frameworks net6.0 and net10.0 (tests run on net8.0 only).
 
+Since stage M3 (`dotnet test` on 2026-12-03: **349 passed**, from 246 before the stage): `CscGlobalClientTests` has 128
+cases and now asserts, for each of the seven calls, the method, the whole URL, the headers and their order, and the body
+as sent (field order, null fields, UTF-8); which calls are repeated and how often; cancellation; the wording of failures;
+and how revoke reads a 400 (D1, D2). Still not covered: the real CA; the 100-second timeout; the waits between retries
+and `Retry-After`; what any log line contains (the logger is the static `LogHandler`); proxy and TLS behaviour; a
+redirect; `net10.0`.
+
 ---
 
 ## 12. Defects and risks
@@ -589,6 +643,11 @@ Listed, not fixed. "Serious" marks the ones most likely to hurt in production.
 | D38 | Renewal and reissue depend on the presence of the `Applicant Last Name` key, not on a value | P:471, 504 |
 | D39 | Machine-specific post-build step; duplicate `status` key in the manifest; stale second change log; unused exception type; end-of-life `net6.0` target with a different Keyfactor.PKI version | PROJ:15-17, IM:6-8, `Exceptions/RetryCountExceededException.cs`, PROJ:26-30 |
 | D40 | The success message says "Order Number" and prints the common name | RM:184 |
+| D41 | **Serious.** Any URL was accepted, so with an `http://` address the API key and bearer token went out unencrypted. Found in stage M3; since then the toolkit refuses plain http except to a loopback address (section 14, Q19) | C:40, C:288 |
+| D42 | The old client followed redirects, and .NET strips only `Authorization` when it does: the `apikey` header was sent on to wherever the CA (or anything answering in its place) redirected. Found in stage M3; the toolkit's client does not follow redirects | C:288 |
+| D43 | A path in `CscGlobalUrl` is silently ignored: `https://host/anything` sends to `https://host/dbs/api/v2/...`. Kept in stage M3 | C:61, C:290 |
+| D44 | If the CA quotes the request back in an error (its error has a `value` field), the CSR reached the logs and the requester inside the error text. Since stage M3 the CSR that was sent is replaced before the text is logged or thrown, but not when the CA returns it with JSON escapes inside it, and not in the `description` the plugin copies into `StatusMessage` | C:71, C:81, RM:158-166 |
+| D45 | The plugin has no way to dispose its client when the Gateway unloads it (`IAnyCAPlugin` has no such call); the last client lives until the process ends | P |
 
 ---
 
@@ -658,6 +717,19 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Flow log lines (flow logger completion after M1). Information `begin` and `end ({n} ms)` are unchanged | Debug `step {step}` when a step was recorded or a timed step **started**, then a second Debug line `[OK]\|[FAIL]\|[SKIP] {step} ({n}ms) - {detail}` (none for an ok step without a note); Debug `>> {branch}` indented one level, Debug `<< {branch}` at the end of a branch; Debug `=== END ===` followed by the whole summary block when the flow ended | One Debug line per step, written when the step **ends**: `step {step} OK\|FAIL\|SKIP ({n}ms) - {detail}`, indented `  \| ` per open branch; Debug `>> {branch}` at the outer indent. **No line when a timed step starts** (a call to the CA that hangs leaves no step line), **no `<<` line**, and **no `=== END ===` summary block**: the summary reaches a log only inside a failed enrollment's `StatusMessage`, which the plugin logs at Error | Proposed | 2026-12-03 |
 | Toolkit packages (settings overrides after M2) | 0.1.0-preview.4 | 0.1.0-preview.5; no change to other package versions | Decided (named in the prompt) | 2026-12-03 |
 | Order of the Warning lines when several connection settings are malformed at once (settings overrides after M2). The text of each line and the values used are unchanged | One line per refused value, in the order the Gateway supplied the values | A secret given as a reference is reported first, in the order supplied; then the other refused values, in the order the toolkit's binder lists the settings (`Enabled`, `SyncFilterDays`, then the plugin's own) | Proposed | 2026-12-03 |
+| Toolkit package (stage M3) | Not referenced | Keyfactor.CAPlugin.Toolkit.Http 0.1.0-preview.5. The set of other packages and their versions is unchanged. No toolkit testing package was added | Decided (named in the M3 prompt) | 2026-12-03 |
+| One client per configuration (stage M3, D5) | A new `CscGlobalClient` and a new `HttpClient`, never disposed, at every read of the plugin's client property | One client per configuration, reused for every call; replaced, and the old one disposed, when `Initialize` brings a different `CscGlobalUrl`, `ApiKey` or `BearerToken`. A call still running on the old client at that moment is aborted. The client holds two `HttpClient`s (GET; POST and PUT), which is one more than was decided: the toolkit sets retries per `HttpClient` | Decided | 2026-12-03 |
+| Timeout and retry on the read calls (stage M3, D32) | Nothing was ever sent twice. No timeout set; `HttpClient`'s default of 100 seconds applied to each request | GET calls (get certificate, custom fields, list): up to 4 attempts after 408, 429, 502, 503, 504 or a connection failure, waits of about 0.5, 1 and 2 seconds, `Retry-After` followed up to 30 seconds; the repeats are not logged. Registration, renewal, reissue and revoke are sent **once**, as before: retries are switched off for them because the toolkit would repeat them after a 429 (and the PUT after more) and does not document that such a request never reached the CA. Timeout set to 100 seconds, now covering a call with all its attempts and waits. The value was not given in the decision; 100 keeps what applied before, the toolkit's default is 60 | Decided | 2026-12-03 |
+| Request and response bodies in the logs (stage M3, D7) | Trace: the whole request JSON for registration, renewal and reissue, from the client and again from the plugin (`Enrollment Request JSON`, `Renewal Request JSON`, `Reissue JSON`); the whole response JSON (`Enrollment Response JSON`, `Renewal Response JSON`, `Reissue Response JSON`, `Revoke Response JSON`, `Single Cert JSON`); the raw renewal response; `File Content` and `Cert String Content` with the certificate text. Error and Warning: the whole CA error body | Trace: `Registration request: certificateType=…, term=…, csr(sha256=…, n chars)` (and for renewal, reissue with `uuid`) from the client only; `Enrollment Response: result: commonName=…, uuid=…, code=…, error: …` and its siblings; `Single Cert: uuid=…, status=…, certificate field of n character(s)`; `File Content: n character(s)`. Error and Warning: the toolkit's excerpt of the body, at most 512 characters, redacted, with the CSR that was sent replaced. Nothing was checked against a real log | Decided | 2026-12-03 |
+| Request body encoding (stage M3, D26) | ASCII, `Content-Type: application/json; charset=us-ascii`; a character outside ASCII arrived as `?` | UTF-8, `Content-Type: application/json; charset=utf-8`. The JSON text is otherwise the same, byte for byte | Decided | 2026-12-03 |
+| **Plain http to a host that is not loopback (stage M3). Not decided; the stage stopped on this point** | Any address was used as given | `HttpClientBuilder` refuses it: the first operation that needs the CA fails with `CaConfigurationException` "Plain http is allowed only for a loopback address (localhost, 127.0.0.1). Use https for a remote CA." There is no switch. `AllowInsecureHttp` is set so that `http://localhost` and loopback addresses still work, with a Warning from the toolkit when a client is made. A URL with another scheme now fails when the client is made, not at the request | Proposed | 2026-12-03 |
+| Redirects (stage M3) | A 3xx answer was followed (`HttpClientHandler` default), with the `apikey` header | Not followed; the call fails as for any other status. The toolkit has no documented setting for it | Proposed | 2026-12-03 |
+| Response body in error messages (stage M3). The exception types and the wording around the body are unchanged | The whole body, in `HttpRequestException.Message`, hence in the logs and in `StatusMessage` (`Enrollment failed: Registration request failed with status code {code}: {body}`) | The toolkit's excerpt: at most 512 characters followed by `...(truncated)`, credentials and registered secrets masked, the sent CSR replaced by `csr(sha256=…, n chars)`. The inner exception is the toolkit's `CaApiException` where there was none. For get certificate and custom fields the reason phrase in `Response status code does not indicate success: 404 (Not Found).` is the standard one, not the one the server sent | Proposed | 2026-12-03 |
+| CA not reached, or no answer in time (stage M3) | `HttpRequestException` with the socket's message; after 100 seconds `TaskCanceledException`, which synchronize treated as a cancellation | `HttpRequestException` with the toolkit's text, `{operation} could not reach the CA: {reason}` or `{operation} timed out.`, the `CaApiException` inside. For a GET this comes after the fourth attempt. A timeout in synchronize is now logged and rethrown as a failure, not as a cancellation | Proposed | 2026-12-03 |
+| Get single record: failure text (stage M3, from removing the blocking wait, D3) | `Error Occurred getting single cert One or more errors occurred. ({reason})` | `Error Occurred getting single cert {reason}`. Still no inner exception (D4) | Proposed | 2026-12-03 |
+| Connection settings missing (stage M3, D8), from the client reading `CscGlobalConfig` | `ApiKey` missing: Error `CA connection data is missing required key 'ApiKey'…`, no request, `NullReferenceException` at the first call. `CscGlobalUrl` or `BearerToken` missing: `KeyNotFoundException`. `CAConnectionData` null: Error `CA connection data is null…`, then `NullReferenceException` | A missing value is an empty one. `CscGlobalUrl` missing or empty: `UriFormatException` at the first operation that needs the CA (as an empty URL always gave). `ApiKey` or `BearerToken` missing: **the request is sent** with an empty `apikey` header or `Authorization: Bearer`, as an empty value always was. The two Error lines are no longer written | Proposed | 2026-12-03 |
+| Cancellation during synchronize (stage M3) | The Gateway's token was looked at only between records | It is also passed to the list request: cancelling while the CA is answering ends the request with `OperationCanceledException` | Proposed | 2026-12-03 |
+| Toolkit behaviour **not** adopted in M3; the old request is kept until decided | Body text as Newtonsoft writes it; null properties sent; revoke PUT with an empty `text/plain; charset=utf-8` body; no `User-Agent`; `Accept`, `Authorization`, `apikey` in that order; a path in `CscGlobalUrl` not sent; blanks around the bearer token dropped | The toolkit would: escape `+ & < > '` and every character outside ASCII in the body as `\uXXXX` (`JsonApiClient`); leave null properties out (`ApiJson.Serialize`); send the PUT with no content and no `Content-Type`; add `User-Agent: CAPlugin-Toolkit/0.1`; send `Authorization` and `apikey` before `Accept`; append the request path to a path in the URL; send the bearer token with its blanks | Proposed | 2026-12-03 |
 
 ---
 
@@ -683,3 +755,9 @@ were **not read**. "Not documented" means the XML has no entry for the member; i
 | Q16 | Should `Enabled` and `RenewalWindowDays` appear in the manifest and README? They are offered by the code and listed in neither. |
 | Q17 | Are the pre-1.0.2 parameter names (`CN DCV Email (admin@boingy.com)`, `Aplicant Pgone (+nn.nnnnnnnn)`) still present in any deployed template, and should they become aliases? |
 | Q18 | How is the renew-or-reissue decision, which needs a CA call and an async Gateway lookup, to be made from `ResolveRenewOrReissue`, which is documented without a cancellation token? |
+| Q19 | **Stage M3 stopped on this.** The toolkit refuses plain http to any host that is not loopback and has no switch. Is that accepted for this plugin (then the row in section 14 becomes Decided), or must an `http://` address that works today keep working (then the toolkit needs a switch, or the client cannot be built on `HttpClientBuilder`)? Does any deployed CA record have an `http://` address? |
+| Q20 | Does the CSC API ever answer with a redirect? The old client followed one; the toolkit's does not. |
+| Q21 | Is 100 seconds the timeout wanted, for one call with all its retries? The list is one unpaged request (D6, Q4) and may be the slowest call. |
+| Q22 | Does the CSC API send 429 or `Retry-After`, and does a 429 on a registration, renewal, reissue or revoke always mean the request was not acted on? Until that is known those four are not retried. |
+| Q23 | Does the Gateway call `Initialize` again on a plugin object that is in use? If it does with changed credentials, the old client is disposed and a call still running on it is aborted. |
+| Q24 | May `ApiKey` and `BearerToken` now accept `env:` and `file:` references (`Sources`), since the client reads them from the settings class? They are still declared `Literal`. |

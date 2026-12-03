@@ -12,19 +12,21 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
 public interface ICscGlobalClient
 {
     Task<RegistrationResponse> SubmitRegistrationAsync(
-        RegistrationRequest registerRequest);
+        RegistrationRequest registerRequest, CancellationToken cancellationToken = default);
 
     Task<RenewalResponse> SubmitRenewalAsync(
-        RenewalRequest renewalRequest);
+        RenewalRequest renewalRequest, CancellationToken cancellationToken = default);
 
     Task<ReissueResponse> SubmitReissueAsync(
-        ReissueRequest reissueRequest);
+        ReissueRequest reissueRequest, CancellationToken cancellationToken = default);
 
-    Task<CertificateResponse> SubmitGetCertificateAsync(string certificateId);
+    Task<CertificateResponse> SubmitGetCertificateAsync(string certificateId,
+        CancellationToken cancellationToken = default);
 
-    Task<List<GetCustomField>> SubmitGetCustomFields();
+    Task<List<GetCustomField>> SubmitGetCustomFields(CancellationToken cancellationToken = default);
 
-    Task<CertificateListResponse> SubmitCertificateListRequestAsync(string? dateFilter = null);
+    Task<CertificateListResponse> SubmitCertificateListRequestAsync(string? dateFilter = null,
+        CancellationToken cancellationToken = default);
 
-    Task<RevokeResponse> SubmitRevokeCertificateAsync(string uuId);
+    Task<RevokeResponse> SubmitRevokeCertificateAsync(string uuId, CancellationToken cancellationToken = default);
 }
