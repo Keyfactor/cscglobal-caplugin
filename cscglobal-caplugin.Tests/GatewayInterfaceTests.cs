@@ -14,8 +14,8 @@ namespace CscGlobalCAPluginTests;
 
 /// <summary>
 ///     The plugin as the Gateway calls it, through <see cref="IAnyCAPlugin" />, since the class derives from the
-///     toolkit's base class (stage M5). Connection validation, ping, get single record and revoke run in the base
-///     class. Every other operation must still reach the plugin's own method and not the base class's, which the
+///     toolkit's base class (stage M5). Connection validation, ping, get single record, revoke and synchronize run in
+///     the base class. Every other operation must still reach the plugin's own method and not the base class's, which the
 ///     other tests cannot show: they call the plugin class directly. Every expectation is what the plugin did
 ///     before stage M5 (docs/migration-baseline.md, section 6), or a change section 14 records as Decided.
 /// </summary>
@@ -219,6 +219,117 @@ public class GatewayInterfaceTests
 
         await plugin.Synchronize(buffer, null, true, CancellationToken.None);
 
+        Assert.True(buffer.IsAddingCompleted);
+        Assert.Empty(buffer);
+    }
+
+    // ---------------------------------------------------------------------
+    // Moved in stage M5, run 4: synchronize runs in the base class and reaches the hook ListCertificatesAsync
+    // ---------------------------------------------------------------------
+
+    private static string ApiCertificate(string commonName, out string leafBase64)
+    {
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        var request = new System.Security.Cryptography.X509Certificates.CertificateRequest($"CN={commonName}", rsa,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(365));
+        leafBase64 = Convert.ToBase64String(certificate.RawData);
+        var pem = "-----BEGIN CERTIFICATE-----\n" +
+                  Convert.ToBase64String(certificate.RawData, Base64FormattingOptions.InsertLineBreaks) +
+                  "\n-----END CERTIFICATE-----\n";
+        return Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(pem));
+    }
+
+    [Fact]
+    public async Task Synchronize_Full_QueuesTheSameRecordsInTheCasOrder_WithOneUnfilteredListCall()
+    {
+        var first = ApiCertificate("first.example.com", out var firstLeaf);
+        var second = ApiCertificate("second.example.com", out var secondLeaf);
+        var client = new Mock<ICscGlobalClient>(MockBehavior.Strict);
+        client.Setup(c => c.SubmitCertificateListRequestAsync(null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models.CertificateListResponse
+            {
+                Results = new()
+                {
+                    new() { Uuid = "uuid-active", Status = "ACTIVE", CertificateType = "CSC TrustedSecure OV", Certificate = first },
+                    new() { Uuid = "uuid-pending", Status = "Pending", Certificate = first },
+                    new() { Uuid = "uuid-initial", Status = "Initial", Certificate = first },
+                    new() { Uuid = "uuid-other-case", Status = "active", Certificate = first },
+                    new() { Uuid = "uuid-no-certificate", Status = "ACTIVE", Certificate = "" },
+                    new() { Uuid = "uuid-revoked", Status = "REVOKED", CertificateType = "4", Certificate = second },
+                    new() { Uuid = "uuid-no-product", Status = "ACTIVE", CertificateType = null!, Certificate = second },
+                    // The CA's list is not de-duplicated: an id that comes twice is queued twice.
+                    new() { Uuid = "uuid-active", Status = "REVOKED", CertificateType = "CSC TrustedSecure OV", Certificate = first }
+                }
+            });
+        var buffer = new BlockingCollection<AnyCAPluginCertificate>();
+
+        await MakePlugin(client).Synchronize(buffer, DateTime.UtcNow.AddDays(-1), true, CancellationToken.None);
+
+        Assert.True(buffer.IsAddingCompleted);
+        var queued = buffer.ToList();
+        Assert.Equal(new[] { "uuid-active", "uuid-revoked", "uuid-no-product", "uuid-active" },
+            queued.Select(q => q.CARequestID));
+        Assert.Equal(new[]
+        {
+            (int)EndEntityStatus.GENERATED, (int)EndEntityStatus.REVOKED, (int)EndEntityStatus.GENERATED,
+            (int)EndEntityStatus.REVOKED
+        }, queued.Select(q => q.Status));
+        Assert.Equal(new[] { firstLeaf, secondLeaf, secondLeaf, firstLeaf }, queued.Select(q => q.Certificate));
+        Assert.Equal(new[] { "CSC TrustedSecure OV", "4", null, "CSC TrustedSecure OV" }, queued.Select(q => q.ProductID));
+        Assert.All(queued, q =>
+        {
+            Assert.Null(q.RevocationDate);
+            Assert.Null(q.RevocationReason);
+            Assert.Null(q.CSR);
+            Assert.Null(q.OldCARequestID);
+        });
+        client.Verify(c => c.SubmitCertificateListRequestAsync(null, It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(null, 5)]
+    [InlineData("0", 5)]
+    [InlineData("10", 10)]
+    public async Task Synchronize_Incremental_FiltersBySyncFilterDaysAndNotByTheLastRun(string? syncFilterDays, int daysBack)
+    {
+        var filters = new List<string?>();
+        var client = new Mock<ICscGlobalClient>(MockBehavior.Strict);
+        client.Setup(c => c.SubmitCertificateListRequestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback<string?, CancellationToken>((filter, _) => filters.Add(filter))
+            .ReturnsAsync(new Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models.CertificateListResponse { Results = new() });
+        var plugin = new CSCGlobalCAPlugin();
+        var data = ConnectionData();
+        if (syncFilterDays != null) data[Constants.SyncFilterDays] = syncFilterDays;
+        IAnyCAPlugin gatewayView = plugin;
+        gatewayView.Initialize(new FakeConfigProvider { CAConnectionData = data }, Mock.Of<ICertificateDataReader>());
+        plugin.ClientFactory = _ => client.Object;
+        var buffer = new BlockingCollection<AnyCAPluginCertificate>();
+
+        // The last run was a year ago; the filter still goes back SyncFilterDays (5 when 0 or unset) from today.
+        await gatewayView.Synchronize(buffer, DateTime.UtcNow.AddDays(-365), false, CancellationToken.None);
+
+        Assert.Equal(new[] { DateTime.Today.Subtract(TimeSpan.FromDays(daysBack)).ToString("yyyy/MM/dd") }, filters);
+        Assert.True(buffer.IsAddingCompleted);
+        Assert.Empty(buffer);
+    }
+
+    [Fact]
+    public async Task Synchronize_ClientThrows_ThrowsTheClientsExceptionWithItsCause_AndCompletesTheBuffer()
+    {
+        var cause = new TimeoutException("no answer");
+        var client = new Mock<ICscGlobalClient>(MockBehavior.Strict);
+        client.Setup(c => c.SubmitCertificateListRequestAsync(null, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("Certificate list request failed with status code 500: oops", cause));
+        var buffer = new BlockingCollection<AnyCAPluginCertificate>();
+
+        var thrown = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            MakePlugin(client).Synchronize(buffer, null, true, CancellationToken.None));
+
+        Assert.Equal("Certificate list request failed with status code 500: oops", thrown.Message);
+        Assert.Same(cause, thrown.InnerException);
         Assert.True(buffer.IsAddingCompleted);
         Assert.Empty(buffer);
     }

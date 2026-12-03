@@ -5,7 +5,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions
 // and limitations under the License.
 
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -15,6 +14,7 @@ using Keyfactor.CAPlugin.Toolkit.Gateway;
 using Keyfactor.CAPlugin.Toolkit.Http;
 using Keyfactor.CAPlugin.Toolkit.Logging;
 using Keyfactor.CAPlugin.Toolkit.Pki;
+using Keyfactor.CAPlugin.Toolkit.Sync;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models;
 using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
@@ -27,10 +27,10 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
 /// <summary>
 ///     The CSC Global plugin on the toolkit's <see cref="CAPluginBase{TConfig}" />. Stage M5 moves it one operation
-///     at a time: connection validation, ping, get single record and revoke run in the base class and reach the
-///     hooks <see cref="ValidateAsync" />, <see cref="PingAsync" />, <see cref="GetRecordAsync" /> and
-///     <see cref="RevokeAsync" />. Every other operation is still the plugin's own method, marked "moved in a
-///     later M5 run".
+///     at a time: connection validation, ping, get single record, revoke and synchronize run in the base class and
+///     reach the hooks <see cref="ValidateAsync" />, <see cref="PingAsync" />, <see cref="GetRecordAsync" />,
+///     <see cref="RevokeAsync" /> and <see cref="ListCertificatesAsync" />. Every other operation is still the
+///     plugin's own method, marked "moved in a later M5 run".
 /// </summary>
 /// <remarks>
 ///     The base class implements every member of <see cref="IAnyCAPlugin" /> and none of them can be overridden.
@@ -225,133 +225,110 @@ public class CSCGlobalCAPlugin : CAPluginBase<CscGlobalConfig>, IAnyCAPlugin
         }
     }
 
-    // moved in a later M5 run
-    public new async Task Synchronize(BlockingCollection<AnyCAPluginCertificate> blockingBuffer, DateTime? lastSync,
-        bool fullSync, CancellationToken cancelToken)
+    /// <summary>
+    ///     Synchronize: the base class's <c>Synchronize</c> calls this hook, puts each record it yields into the
+    ///     Gateway's buffer in the order yielded, and completes the buffer however the run ends. One
+    ///     <c>GET /tls/certificate</c>, unpaged, as it always was.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         A full run (<see cref="SyncContext.Force" />) asks for every ACTIVE and REVOKED order. Any other run
+    ///         adds the effective-date filter, counted back from today by the plugin's own
+    ///         <see cref="SyncFilterDays" /> (5 when it is 0 or was never set; defect D34 kept). The time of the
+    ///         last run, and with it <see cref="SyncContext.Since" />, is not used, as it never was.
+    ///     </para>
+    ///     <para>
+    ///         As in <see cref="GetRecordAsync" />, the CA is asked through the plugin's one client, built from the
+    ///         settings as <see cref="Initialize" /> bound them in exact case, and not from
+    ///         <paramref name="config" />.
+    ///     </para>
+    ///     <para>
+    ///         The list request is given <paramref name="ct" />, which is the Gateway's own token, as before. The
+    ///         sequence is therefore a local function and does not take a token marked
+    ///         <c>[EnumeratorCancellation]</c>: with that attribute the request would get a token linked to one
+    ///         the base class makes for the run. The base class stops asking for records when the run is cancelled.
+    ///     </para>
+    /// </remarks>
+    protected override IAsyncEnumerable<CaCertificateRecord> ListCertificatesAsync(CscGlobalConfig config,
+        SyncContext context, CancellationToken ct)
     {
-        Logger.LogTrace($"Full Sync? {fullSync.ToString()}");
-        Logger.MethodEntry();
-        using var flow = FlowLogger.Begin(Logger, "Synchronize");
+        return ListFromCa();
 
-        if (!Enabled)
+        async IAsyncEnumerable<CaCertificateRecord> ListFromCa()
         {
-            Logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Skipping Synchronize.");
-            blockingBuffer.CompleteAdding();
-            Logger.MethodExit(LogLevel.Debug);
-            return;
-        }
-
-        try
-        {
-            if (fullSync)
+            string? dateFilter = null;
+            if (context.Force)
             {
                 Logger.LogInformation("Performing full sync - no date filter applied");
-                flow.Step("DetermineSyncMode", "Full sync - no date filter applied");
-                await SyncCertificates(blockingBuffer, cancelToken, null, flow);
             }
             else
             {
                 var filterDays = SyncFilterDays > 0 ? SyncFilterDays : CscGlobalConfig.SyncFilterDaysWhenUnset;
                 var filterDate = DateTime.Today.Subtract(TimeSpan.FromDays(filterDays));
-                var dateFilter = filterDate.ToString("yyyy/MM/dd");
+                dateFilter = filterDate.ToString("yyyy/MM/dd");
                 Logger.LogInformation($"Performing incremental sync with expiration date filter: {dateFilter}");
-                flow.Step("DetermineSyncMode", $"Incremental sync with expiration date filter: {dateFilter}");
-                await SyncCertificates(blockingBuffer, cancelToken, dateFilter, flow);
             }
 
-            blockingBuffer.CompleteAdding();
-            Logger.LogInformation("Csc Global Synchronize Task completed successfully");
-        }
-        catch (OperationCanceledException)
-        {
-            Logger.LogWarning("Csc Global Synchronize Task was cancelled");
-            flow.FailStep("Synchronize", "Task was cancelled");
-            blockingBuffer.CompleteAdding();
-            throw;
-        }
-        catch (Exception e)
-        {
-            Logger.LogError(e, $"Csc Global Synchronize Task failed! {LogHandler.FlattenException(e)}");
-            flow.FailStep("Synchronize", e.Message);
-            Logger.MethodExit();
-            blockingBuffer.CompleteAdding();
-            throw;
-        }
+            var certs = await CscGlobalClient.SubmitCertificateListRequestAsync(dateFilter, ct);
 
-        Logger.MethodExit(LogLevel.Debug);
-    }
+            Logger.LogInformation($"Retrieved {certs?.Results?.Count ?? 0} certificate(s) from CSC Global for sync");
 
-    private async Task SyncCertificates(BlockingCollection<AnyCAPluginCertificate> blockingBuffer,
-        CancellationToken cancelToken, string? dateFilter, Flow flow)
-    {
-        var certs = await flow.StepAsync("SubmitCertificateListRequest",
-            () => CscGlobalClient.SubmitCertificateListRequestAsync(dateFilter, cancelToken));
-
-        Logger.LogInformation($"Retrieved {certs?.Results?.Count ?? 0} certificate(s) from CSC Global for sync");
-
-        if (certs?.Results == null)
-        {
-            Logger.LogWarning("Certificate list request returned no results collection; nothing to sync");
-            flow.Step("QueueCertificates", "No results collection returned; nothing to sync");
-            return;
-        }
-
-        var queuedCount = 0;
-        var skippedCount = 0;
-        foreach (var currentResponseItem in certs.Results)
-        {
-            cancelToken.ThrowIfCancellationRequested();
-            Logger.LogTrace($"Took Certificate ID {currentResponseItem?.Uuid} from Queue");
-            var certStatus = _requestManager.MapReturnStatus(currentResponseItem?.Status);
-
-            //Keyfactor sync only seems to work when there is a valid cert and I can only get Active valid certs from Csc Global
-            if (certStatus == Convert.ToInt32(EndEntityStatus.GENERATED) ||
-                certStatus == Convert.ToInt32(EndEntityStatus.REVOKED))
+            if (certs?.Results == null)
             {
-                var productId = currentResponseItem?.CertificateType;
+                Logger.LogWarning("Certificate list request returned no results collection; nothing to sync");
+                yield break;
+            }
 
-                var fileContent =
-                    PreparePemTextFromApi(
-                        currentResponseItem?.Certificate ?? string.Empty);
+            var queuedCount = 0;
+            var skippedCount = 0;
+            foreach (var currentResponseItem in certs.Results)
+            {
+                Logger.LogTrace($"Took Certificate ID {currentResponseItem?.Uuid} from Queue");
+                _requestManager.MapReturnStatus(currentResponseItem?.Status, out var status);
 
-                if (fileContent.Length > 0)
+                //Keyfactor sync only seems to work when there is a valid cert and I can only get Active valid certs from Csc Global
+                if (status != CertStatus.Issued && status != CertStatus.Revoked)
                 {
-                    Logger.LogTrace($"File Content: {fileContent.Length} character(s)");
-                    var certData = fileContent.Replace("\r\n", string.Empty);
-                    var certString = GetEndEntityCertificate(certData);
-                    if (certString.Length > 0)
-                    {
-                        Logger.LogTrace($"Queueing Certificate ID {currentResponseItem?.Uuid} with ProductID '{productId ?? "(null)"}'");
-                        blockingBuffer.Add(new AnyCAPluginCertificate
-                        {
-                            CARequestID = $"{currentResponseItem?.Uuid}",
-                            Certificate = certString,
-                            Status = certStatus,
-                            ProductID = productId
-                        }, cancelToken);
-                        queuedCount++;
-                    }
-                    else
-                    {
-                        Logger.LogWarning($"Could not extract end-entity certificate for {currentResponseItem?.Uuid}; skipping sync of this record");
-                        skippedCount++;
-                    }
+                    Logger.LogTrace($"Skipping Certificate ID {currentResponseItem?.Uuid} - status {currentResponseItem?.Status} is not eligible for sync");
+                    skippedCount++;
+                    continue;
                 }
-                else
+
+                var productId = currentResponseItem?.CertificateType;
+                var fileContent = PreparePemTextFromApi(currentResponseItem?.Certificate ?? string.Empty);
+                if (fileContent.Length == 0)
                 {
                     Logger.LogWarning($"No certificate content returned by CSC Global for {currentResponseItem?.Uuid}; skipping sync of this record");
                     skippedCount++;
+                    continue;
                 }
-            }
-            else
-            {
-                Logger.LogTrace($"Skipping Certificate ID {currentResponseItem?.Uuid} - status {currentResponseItem?.Status} is not eligible for sync");
-                skippedCount++;
-            }
-        }
 
-        flow.Step("QueueCertificates", $"Queued {queuedCount}, skipped {skippedCount}");
-        Logger.LogInformation($"Sync queued {queuedCount} certificate(s), skipped {skippedCount}");
+                Logger.LogTrace($"File Content: {fileContent.Length} character(s)");
+                var certData = fileContent.Replace("\r\n", string.Empty);
+                var certString = GetEndEntityCertificate(certData);
+                if (certString.Length == 0)
+                {
+                    Logger.LogWarning($"Could not extract end-entity certificate for {currentResponseItem?.Uuid}; skipping sync of this record");
+                    skippedCount++;
+                    continue;
+                }
+
+                // Issued and Revoked reach the Gateway as GENERATED (40) and REVOKED (50), the numbers it was
+                // always given here, so GatewayStatusCode is not set. No revocation date or reason either, as
+                // before (defect D30).
+                Logger.LogTrace($"Queueing Certificate ID {currentResponseItem?.Uuid} with ProductID '{productId ?? "(null)"}'");
+                queuedCount++;
+                yield return new CaCertificateRecord
+                {
+                    CaRequestId = $"{currentResponseItem?.Uuid}",
+                    Certificate = certString,
+                    Status = status,
+                    ProductId = productId
+                };
+            }
+
+            Logger.LogInformation($"Sync queued {queuedCount} certificate(s), skipped {skippedCount}");
+        }
     }
 
     /// <summary>
