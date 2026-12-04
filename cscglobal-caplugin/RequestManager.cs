@@ -574,8 +574,6 @@ public class RequestManager
         .Map(CertStatus.Revoked, Revoked)
         .WithDefault(CertStatus.Failed);
 
-    public int MapReturnStatus(string? cscGlobalStatus) => MapReturnStatus(cscGlobalStatus, out _);
-
     /// <summary>
     ///     The Gateway's status number for one of the CA's status words, and in <paramref name="state" /> the
     ///     toolkit state the word stands for, which the base class's hooks report.

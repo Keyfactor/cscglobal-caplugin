@@ -6,7 +6,6 @@
 // and limitations under the License.
 
 using System.Net;
-using System.Net.Http.Headers;
 using System.Runtime.ExceptionServices;
 using Keyfactor.CAPlugin.Toolkit.Abstractions;
 using Keyfactor.CAPlugin.Toolkit.Config;
@@ -75,10 +74,13 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
         Redactor.Register(config.ApiKey);
         Redactor.Register(config.BearerToken);
 
-        // Parsed as HttpClient parsed it when it was a default header: blanks around the token are dropped, and a
-        // token that cannot be a header value is refused here.
-        var bearer = new HeaderAuthenticator("Authorization",
-            AuthenticationHeaderValue.Parse("Bearer " + config.BearerToken).ToString());
+        // Blanks around the token are dropped, as when it was a default header. A token or key with a line break or
+        // another control character is refused with a message that names the header and never repeats the value.
+        // A missing token is an empty one and is still sent as a bare "Bearer" (D8, Proposed): HeaderAuthenticator.Bearer
+        // refuses an empty token, so that case is kept as it was.
+        var bearer = string.IsNullOrEmpty(config.BearerToken?.Trim(' ', '\t'))
+            ? new HeaderAuthenticator("Authorization", "Bearer")
+            : HeaderAuthenticator.Bearer(config.BearerToken);
         var apiKey = new HeaderAuthenticator("apikey", config.ApiKey);
 
         var options = new HttpOptions
@@ -97,13 +99,22 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
         // CSC needs two fixed headers on every request. The credentials are fixed, so a 401 is an error, as it
         // always was.
         _api = new JsonApiClient(_http, Logger) { Authenticator = new CompositeAuthenticator(bearer, apiKey) };
-        Logger.LogDebug($"CscGlobalClient configured for base URL {configuredUrl}");
+        // The configured address may carry a password (https://user:password@host/); the redactor masks it.
+        Logger.LogDebug($"CscGlobalClient configured for base URL {Redactor.Redact(configuredUrl.ToString())}");
     }
 
+    /// <summary>
+    ///     Disposing the client aborts a call that is still running on it. The plugin does so when the CA settings
+    ///     change while a call is in flight; the toolkit reports an aborted call as a timeout, so the client notes the
+    ///     disposal first and words the failure for what happened.
+    /// </summary>
     public void Dispose()
     {
+        _disposed = true;
         _http.Dispose();
     }
+
+    private volatile bool _disposed;
 
     public async Task<RegistrationResponse> SubmitRegistrationAsync(
         RegistrationRequest registerRequest, CancellationToken cancellationToken = default)
@@ -337,10 +348,24 @@ public sealed class CscGlobalClient : ICscGlobalClient, IDisposable
         }
         catch (CaApiException e)
         {
-            // No status: the CA was not reached, or did not answer in time.
+            // No status: the CA was not reached, or did not answer in time. If the client was disposed meanwhile (the CA
+            // settings were changed while the call was running), the toolkit's "timed out" is not what happened.
+            if (_disposed)
+                throw new HttpRequestException(ReconfiguredWhileRunning(operation, retry), e);
+
             throw new HttpRequestException(e.Message, e);
         }
     }
+
+    /// <summary>
+    ///     What a call that was stopped by a change of the CA settings tells the Gateway. A call that is not repeated
+    ///     (an order, a renewal, a reissue, a revocation) may already have reached CSC Global and been acted on.
+    /// </summary>
+    private static string ReconfiguredWhileRunning(string operation, bool wasRepeatable) =>
+        $"{operation} was stopped because the CA configuration was changed while the call was running." +
+        (wasRepeatable
+            ? string.Empty
+            : " CSC Global may already have acted on the request; check there before sending it again.");
 
     /// <summary>
     ///     Reads a body into a model with <see cref="ApiJson" />, with the outcomes the plugin's own parsing had: an

@@ -2,7 +2,12 @@
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.
 
 using System.Text.RegularExpressions;
+using Keyfactor.AnyGateway.Extensions;
 using Keyfactor.CAPlugin.Toolkit.Logging;
+using Keyfactor.Extensions.CAPlugin.CSCGlobal;
+using Keyfactor.Extensions.CAPlugin.CSCGlobal.Client.Models;
+using Keyfactor.Extensions.CAPlugin.CSCGlobal.Interfaces;
+using Keyfactor.PKI.Enums.EJBCA;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -178,5 +183,88 @@ public class FlowLoggerTests
         const string masked = "Registration request failed with status code 500: apikey=[REDACTED]";
         Assert.Contains("  [FAIL] Enroll - " + masked + NL, flow.DetailedSummary());
         Assert.Equal("[FAIL] - " + masked, flow.SummaryEntries()["Flow Step 01: Enroll"]);
+    }
+
+    // ---------------------------------------------------------------------
+    // The summary the plugin itself produces (review finding 6). The cases above drive the toolkit's Flow with the
+    // shapes the plugin uses; these read what a requester is shown for a real enrollment: the entries of
+    // EnrollmentContext for the skip and the failed timed step of the renewal decision, and the masking of a failure
+    // reason that reaches them.
+    // ---------------------------------------------------------------------
+
+    private sealed class FakeConfigProvider : IAnyCAPluginConfigProvider
+    {
+        public Dictionary<string, object> CAConnectionData { get; set; } = new();
+    }
+
+    private static async Task<EnrollmentResult> RenewThroughThePlugin(Func<Mock<ICscGlobalClient>, string, Task> arrange)
+    {
+        var uuid = Guid.NewGuid().ToString();
+        var client = new Mock<ICscGlobalClient>();
+        client.Setup(c => c.SubmitGetCustomFields(It.IsAny<CancellationToken>())).ReturnsAsync(new List<GetCustomField>());
+        client.Setup(c => c.SubmitRenewalAsync(It.IsAny<RenewalRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RenewalResponse { Result = new Result { CommonName = "renewed.example.com" } });
+        await arrange(client, uuid);
+
+        var reader = new Mock<ICertificateDataReader>();
+        reader.Setup(r => r.GetRequestIDBySerialNumber("ABC123")).ReturnsAsync(uuid);
+        reader.Setup(r => r.GetExpirationDateByRequestId(uuid)).Returns(DateTime.Now.AddDays(-1));
+
+        var plugin = new CSCGlobalCAPlugin();
+        plugin.Initialize(new FakeConfigProvider
+        {
+            CAConnectionData = new()
+            {
+                ["CscGlobalUrl"] = "https://api.csc.test", ["ApiKey"] = "made-up-key", ["BearerToken"] = "made-up-token"
+            }
+        }, reader.Object);
+        plugin.ClientFactory = _ => client.Object;
+
+        return await plugin.Enroll(TestCsr.Base64, "CN=test", new Dictionary<string, string[]>(),
+            new EnrollmentProductInfo
+            {
+                ProductID = "CSC TrustedSecure OV",
+                ProductParameters = new Dictionary<string, string> { ["PriorCertSN"] = "ABC123", ["Applicant Last Name"] = "Doe" }
+            }, RequestFormat.PKCS10, EnrollmentType.RenewOrReissue);
+    }
+
+    [Fact]
+    public async Task PluginOutput_ASkippedStep_IsShownToTheRequesterInTheEnrollmentContext()
+    {
+        var result = await RenewThroughThePlugin((client, uuid) =>
+        {
+            client.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new CertificateResponse { OrderDate = "not-a-date" });
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result.Status);
+        var context = result.EnrollmentContext.ToDictionary(e => e.Key, e => WithoutTimes(e.Value));
+        Assert.Equal("[OK] {n}ms total - 5 steps (4 ok, 0 failed, 1 skipped)", context["Flow: Enroll"]);
+        Assert.Equal("[OK]", context["Flow Step 01: SubmitGetCustomFields"].Substring(0, 4));
+        Assert.Equal("[OK] ({n}ms)", context["Flow Step 02: FetchLiveCertForDecision"]);
+        Assert.Equal("[SKIP] - orderDate unavailable, falling back to cert expiry", context["Flow Step 03: FetchLiveCertForDecision"]);
+        Assert.StartsWith("[OK] - fallback expiry check: expirationDate=", context["Flow Step 04: DetermineRenewOrReissue"]);
+        Assert.EndsWith("isRenewal=True", context["Flow Step 04: DetermineRenewOrReissue"]);
+        Assert.Equal("[OK] ({n}ms)", context["Flow Step 05: SubmitRenewal"]);
+    }
+
+    [Fact]
+    public async Task PluginOutput_AFailedTimedStep_IsShownWithItsReason_AndACredentialShapedReasonIsMasked()
+    {
+        var result = await RenewThroughThePlugin((client, uuid) =>
+        {
+            client.Setup(c => c.SubmitGetCertificateAsync(uuid, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new InvalidOperationException("lookup failed: apikey=12345678901234567890"));
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal((int)EndEntityStatus.EXTERNALVALIDATION, result.Status);
+        var context = result.EnrollmentContext.ToDictionary(e => e.Key, e => WithoutTimes(e.Value));
+        Assert.Equal("[FAILED] {n}ms total - 5 steps (3 ok, 2 failed, 0 skipped)", context["Flow: Enroll"]);
+        Assert.Equal("[FAIL] ({n}ms) - lookup failed: apikey=[REDACTED]", context["Flow Step 02: FetchLiveCertForDecision"]);
+        Assert.Equal("[FAIL] - falling back to cert expiry: lookup failed: apikey=[REDACTED]",
+            context["Flow Step 03: FetchLiveCertForDecision"]);
+        Assert.DoesNotContain("12345678901234567890", string.Join("\n", result.EnrollmentContext.Values));
     }
 }

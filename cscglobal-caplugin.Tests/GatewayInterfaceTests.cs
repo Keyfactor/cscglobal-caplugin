@@ -139,7 +139,10 @@ public class GatewayInterfaceTests
         var direct = (CSCGlobalCAPlugin)plugin;
 
         Assert.Equal(direct.GetProductIds(), plugin.GetProductIds());
-        Assert.Equal(CscGlobalConfig.OfferedSettings, plugin.GetCAConnectorAnnotations().Keys);
+        Assert.Equal(new[]
+        {
+            "Enabled", "CscGlobalUrl", "ApiKey", "BearerToken", "DefaultPageSize", "SyncFilterDays", "RenewalWindowDays"
+        }, plugin.GetCAConnectorAnnotations().Keys);
         Assert.Equal(direct.GetTemplateParameterAnnotations().Keys, plugin.GetTemplateParameterAnnotations().Keys);
         Assert.Equal(12, plugin.GetTemplateParameterAnnotations().Count);
     }
@@ -1120,7 +1123,10 @@ public class GatewayInterfaceTests
         // shows it from the annotation default declared on CscGlobalConfig; the plugin no longer hides the method.
         var annotations = MakePlugin().GetCAConnectorAnnotations();
 
-        Assert.Equal(CscGlobalConfig.OfferedSettings, annotations.Keys);
+        Assert.Equal(new[]
+        {
+            "Enabled", "CscGlobalUrl", "ApiKey", "BearerToken", "DefaultPageSize", "SyncFilterDays", "RenewalWindowDays"
+        }, annotations.Keys);
         Assert.Equal("", annotations[Constants.CscGlobalApiKey].DefaultValue);
         Assert.Equal("", annotations[Constants.BearerToken].DefaultValue);
         Assert.All(annotations.Values, a => Assert.NotNull(a.DefaultValue));

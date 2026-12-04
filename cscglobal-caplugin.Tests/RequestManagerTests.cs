@@ -359,7 +359,7 @@ public class RequestManagerTests
     [MemberData(nameof(MapReturnStatusCases))]
     public void MapReturnStatus_MapsExpectedStatus(string? cscStatus, int expected)
     {
-        Assert.Equal(expected, Manager.MapReturnStatus(cscStatus!));
+        Assert.Equal(expected, Manager.MapReturnStatus(cscStatus!, out _));
     }
 
     // ---------------------------------------------------------------------

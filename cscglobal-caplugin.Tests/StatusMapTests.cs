@@ -65,7 +65,7 @@ public class StatusMapTests
     [InlineData("   ", 11)]
     public void MapReturnStatus_GivesWhatTheSwitchStatementGave(string? word, int expected)
     {
-        Assert.Equal(expected, new RequestManager().MapReturnStatus(word));
+        Assert.Equal(expected, new RequestManager().MapReturnStatus(word, out _));
     }
 
     [Theory]
@@ -106,7 +106,7 @@ public class StatusMapTests
         Assert.Equal(toolkit, RequestManager.Statuses.Resolve(word, out var known));
         Assert.True(known);
 
-        Assert.Equal(11, new RequestManager().MapReturnStatus(word));
+        Assert.Equal(11, new RequestManager().MapReturnStatus(word, out _));
     }
 
     [Theory]

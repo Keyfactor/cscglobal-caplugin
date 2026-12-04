@@ -5,7 +5,7 @@ Breaking changes
 - The plugin now needs a Gateway that loads Keyfactor.AnyGateway.IAnyCAPlugin 3.3.0 and Keyfactor.PKI 8.3.1 (previously 3.1.0 and 8.1.1). Check your AnyCA Gateway REST version before upgrading.
 
 Changed
-- The plugin now uses the Keyfactor.CAPlugin.Toolkit libraries (0.1.0-preview.11). They ship in the plugin folder next to CSCGlobalCAPlugin.dll: install the whole folder, not the plugin DLL alone.
+- The plugin now uses the Keyfactor.CAPlugin.Toolkit libraries (0.1.0-preview.12). They ship in the plugin folder next to CSCGlobalCAPlugin.dll: install the whole folder, not the plugin DLL alone.
 - The descriptions of the CA connection settings shown by the Gateway have been rewritten to say what each setting does and what values it accepts. The setting names, their order, types and defaults are unchanged.
 - The description of the enrollment field "CN DCV Email" now gives its example address as admin@example.com. The field's name and use are unchanged.
 - Read-only calls to CSC (get certificate, list certificates, custom fields) are now retried, up to 4 attempts, after a 408, 429, 502, 503 or 504 response or a connection failure. Orders, renewals, reissues and revocations are still sent once and never repeated. Each call now has a 100 second limit that covers all of its attempts.
@@ -17,6 +17,9 @@ Changed
 - The enrollment types Renew and Reissue, when the Gateway sends them explicitly, now return a FAILED result "Unhandled enrollment type ..." instead of no result. Renewal and reissue through "renew or reissue" work as before. Any other enrollment type the plugin does not know is handled as a new enrollment.
 - Saving a certificate template with a product ID the plugin does not offer is now refused with "Unknown product '<id>'. Available products: ...", and a template without a product ID with "A product id is required.". This check is now also made when the CA is disabled.
 - A record lookup for an order that has no certificate yet now returns no certificate rather than an empty text.
+- The bearer token is now checked by the toolkit instead of by the .NET header parser. Blanks and line endings around the token are dropped, as before for blanks. A token that contains a comma or a double quote, which the old parser refused, is now sent as it is.
+- If the CA connection settings are saved while a call to CSC is still running, that call now fails with "... was stopped because the CA configuration was changed while the call was running" instead of "... timed out". For an order, renewal, reissue or revocation the message adds that CSC may already have acted on the request.
+- The package System.Security.Cryptography.Pkcs is now pinned to 8.0.2 (it arrived at 8.0.0 through Keyfactor.PKI). Version 8.0.0 has two published advisories (GHSA-2fmv-rv2c-59x7, GHSA-846f-f764-76mx); the patched library now ships in the plugin folder and the restore warnings are gone.
 
 Fixed
 - The plugin no longer creates a new HTTP client, which was never released, for every call to CSC. One client is kept per CA configuration and replaced when the URL, API key or bearer token changes.
@@ -26,6 +29,8 @@ Fixed
 - A revocation that CSC refuses without giving a reason is now reported as an error. It was returned as a status number instead of an error.
 - A record lookup no longer calls CSC when the CA is disabled.
 - A CSR supplied in PEM form (with its BEGIN and END CERTIFICATE REQUEST lines) is now sent to CSC as well-formed PEM. Before, the text could be re-wrapped with a line break inside its last line. A CSR supplied as base64 with line breaks and no header is now sent as the same base64 on one line would be. Requests supplied as a single line of base64 are sent exactly as before.
+- An API key or bearer token that was pasted with a line break or another control character inside it (or an API key with one at its end) is now refused with a message that names the setting's header ("apikey" or "Authorization") and nothing is sent to CSC. Before, the value was sent, or the error text repeated it.
+- The API key and bearer token no longer appear in error text from a record lookup, a revocation or synchronization, and a password in the CSC address (https://user:password@host/) is no longer written to the log, in the "Configuration loaded" line or in the client's Debug line.
 
 v1.2.0
 - Added support for CSC TrustedSecure EV, Multiple Names; CSC TrustedSecure OV Wildcard, Multiple Names; and CSC TrustedSecure DV Wildcard, Multiple Names certificate products

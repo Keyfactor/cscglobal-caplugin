@@ -6,7 +6,6 @@
 // and limitations under the License.
 
 using Keyfactor.CAPlugin.Toolkit.Config;
-using Microsoft.Extensions.Logging;
 
 namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
 
@@ -40,18 +39,6 @@ namespace Keyfactor.Extensions.CAPlugin.CSCGlobal;
     nameof(SyncFilterDays), nameof(RenewalWindowDays))]
 public sealed class CscGlobalConfig : PluginConfigBase
 {
-    /// <summary>The settings the plugin offers, in the order the Gateway has always been given them.</summary>
-    internal static readonly IReadOnlyList<string> OfferedSettings = new[]
-    {
-        nameof(Enabled),
-        nameof(CscGlobalUrl),
-        nameof(ApiKey),
-        nameof(BearerToken),
-        nameof(DefaultPageSize),
-        nameof(SyncFilterDays),
-        nameof(RenewalWindowDays)
-    };
-
     /// <summary>What the plugin does when <c>SyncFilterDays</c> is absent, blank or 0.</summary>
     internal const int SyncFilterDaysWhenUnset = 5;
 
@@ -83,31 +70,4 @@ public sealed class CscGlobalConfig : PluginConfigBase
         "renewal; earlier than that it is sent as a free reissue under the same order. Whole number, 1 or more. " +
         "A value that is not is ignored and 30 is used.")]
     public int RenewalWindowDays { get; set; } = 30;
-
-    /// <summary>
-    ///     Binds the Gateway's connection data with the toolkit's lenient binder: a value of the wrong kind or outside
-    ///     its range is reported at Warning, the setting takes its default, and the plugin still loads. Names bind
-    ///     only in their exact case, as the plugin has always looked them up.
-    /// </summary>
-    /// <exception cref="Keyfactor.CAPlugin.Toolkit.Abstractions.CaConfigurationException">
-    ///     The lenient binder still reports an error. No input is known to cause this.
-    /// </exception>
-    internal static BoundConnection Bind(IEnumerable<KeyValuePair<string, object>>? connectionData, ILogger logger)
-    {
-        var data = (connectionData ?? Enumerable.Empty<KeyValuePair<string, object>>())
-            .Select(entry => new KeyValuePair<string, object?>(entry.Key, entry.Value)).ToList();
-        var result = new ConfigBinder(SecretResolver.Default) { Lenient = true, CaseSensitiveKeys = true }
-            .Bind<CscGlobalConfig>(data);
-
-        // The binder's messages name the setting and never repeat a secret's value.
-        foreach (var warning in result.Warnings) logger.LogWarning("{Warning}", warning);
-
-        var supplied = data.Select(entry => entry.Key)
-            .Where(key => OfferedSettings.Contains(key, StringComparer.Ordinal) && !result.Refused.Contains(key))
-            .ToHashSet(StringComparer.Ordinal);
-        return new BoundConnection(result.Require(), supplied);
-    }
 }
-
-/// <summary>The bound settings, and which of them came from a supplied value the binder accepted.</summary>
-internal sealed record BoundConnection(CscGlobalConfig Config, IReadOnlySet<string> Supplied);
